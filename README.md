@@ -32,7 +32,8 @@ DataSense/
 ├── reports/
 │   └── baseline_a_results.json         # Rapport automatisé de performance de la Baseline A
 ├── docs/
-│   └── RECHERCHE_SEMANTIQUE.md         # Routage, schéma et préparation des avis vectoriels
+│   ├── RECHERCHE_SEMANTIQUE.md         # Routage, schéma et préparation des avis vectoriels
+│   └── DATA_ENGINEERING.md             # Ingestion, profilage et stockage des datasets utilisateurs
 ├── scripts/
 │   ├── evaluate_baseline_a.py          # Script d'évaluation automatisé (taux de succès, exactitude, temps)
 │   ├── seed_demo_data.py               # Générateur de données réalistes d'évaluation
