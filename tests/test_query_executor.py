@@ -13,9 +13,15 @@ from sqlalchemy.exc import (
 
 from backend.database.query_executor import QueryExecutor
 from backend.config.settings import DatabaseSettings, Settings
+from backend.security.sql_validator import SQLValidationCode
+from backend.services.dataset_context import DatasetContext
 
 
-def _mock_executor(statement_timeout_ms=1234):
+def _mock_executor(
+    statement_timeout_ms=1234,
+    allowed_tables=("arxiv_papers",),
+    database_name="datasense",
+):
     connection = MagicMock()
     connection.in_transaction.return_value = True
     connection.execution_options.return_value = connection
@@ -32,10 +38,9 @@ def _mock_executor(statement_timeout_ms=1234):
 
     settings = Settings(
         db=DatabaseSettings(
+            name=database_name,
             statement_timeout_ms=statement_timeout_ms,
-            allowed_query_tables=(
-                "customers", "orders", "order_items", "order_payments", "order_reviews"
-            ),
+            allowed_query_tables=tuple(allowed_tables),
         )
     )
     executor = QueryExecutor(
@@ -60,13 +65,13 @@ def executor():
 
 
 def test_validate_valid_select(executor):
-    is_valid, err = executor.validate_sql("SELECT COUNT(*) FROM orders;")
+    is_valid, err = executor.validate_sql("SELECT COUNT(*) FROM arxiv_papers;")
     assert is_valid is True
     assert err is None
 
 
 def test_validate_valid_with_cte(executor):
-    sql = "WITH delivered AS (SELECT * FROM orders WHERE order_status = 'delivered') SELECT COUNT(*) FROM delivered;"
+    sql = "WITH recent AS (SELECT * FROM arxiv_papers WHERE update_date >= '2024-01-01') SELECT COUNT(*) FROM recent;"
     is_valid, err = executor.validate_sql(sql)
     assert is_valid is True
     assert err is None
@@ -87,7 +92,7 @@ def test_validate_reject_multi_statement(executor):
 
 @pytest.mark.parametrize("bad_keyword", ["DROP", "DELETE", "UPDATE", "INSERT", "TRUNCATE", "ALTER"])
 def test_validate_reject_mutation_keywords(executor, bad_keyword):
-    sql = f"{bad_keyword} TABLE orders;"
+    sql = f"{bad_keyword} TABLE arxiv_papers;"
     is_valid, err = executor.validate_sql(sql)
     assert is_valid is False
     assert "forbidden" in err.lower() or "only select" in err.lower()
@@ -116,6 +121,98 @@ def test_execute_preserves_named_parameters(executor):
     assert connection.execute.call_args_list[-1].args[1] == {"value": 7}
 
 
+@pytest.mark.parametrize(
+    ("sql", "allowed_tables", "columns", "rows", "params"),
+    [
+        (
+            "SELECT id FROM arxiv_papers WHERE update_date = :date",
+            ("arxiv_papers",),
+            ["id"],
+            [(7,)],
+            {"date": "2025-01-01"},
+        ),
+        (
+            "SELECT SUM(view_count) AS total FROM arxiv_papers",
+            ("arxiv_papers",),
+            ["total"],
+            [(12,)],
+            None,
+        ),
+        (
+            "SELECT o.order_id, c.customer_city FROM orders o "
+            "JOIN customers c ON c.customer_id = o.customer_id",
+            ("orders", "customers"),
+            ["order_id", "customer_city"],
+            [(1, None), (2, "Paris")],
+            None,
+        ),
+    ],
+)
+def test_execute_dataset_queries_preserves_columns_rows_and_nulls(
+    sql, allowed_tables, columns, rows, params
+):
+    executor, _, connection, _ = _mock_executor(allowed_tables=allowed_tables)
+    result_cursor = connection.execute.return_value
+    result_cursor.keys.return_value = columns
+    result_cursor.fetchmany.return_value = rows
+
+    result = executor.execute(sql, params)
+
+    assert result.success
+    assert result.column_names == columns
+    assert result.row_count == len(rows)
+    assert isinstance(result.data, pd.DataFrame)
+    assert result.data.to_dict(orient="records")[0][columns[0]] == rows[0][0]
+    if len(columns) > 1:
+        assert pd.isna(result.data.iloc[0, 1])
+    assert result_cursor.close.call_count == 1
+
+
+def test_execute_empty_result_preserves_column_metadata():
+    executor, _, connection, _ = _mock_executor()
+    result_cursor = connection.execute.return_value
+    result_cursor.keys.return_value = ["id", "label"]
+    result_cursor.fetchmany.return_value = []
+
+    result = executor.execute("SELECT id, label FROM arxiv_papers WHERE id = 99")
+
+    assert result.success
+    assert result.row_count == 0
+    assert result.column_names == ["id", "label"]
+    assert result.data is not None and result.data.empty
+    assert result_cursor.close.call_count == 1
+
+
+def test_execute_clamps_limit_and_fetches_no_more_than_configured_maximum():
+    executor, _, connection, _ = _mock_executor()
+    result_cursor = connection.execute.return_value
+    result_cursor.keys.return_value = ["id"]
+    result_cursor.fetchmany.return_value = [(1,), (2,)]
+
+    result = executor.execute("SELECT id FROM arxiv_papers LIMIT 5000")
+
+    assert result.success
+    assert result.sql.endswith("LIMIT 500")
+    result_cursor.fetchmany.assert_called_once_with(500)
+    result_cursor.close.assert_called_once()
+
+
+def test_cursor_close_failure_invalidates_connection_and_rolls_back():
+    executor, engine, connection, connection_context = _mock_executor()
+    result_cursor = connection.execute.return_value
+    result_cursor.close.side_effect = SQLAlchemyError("private cursor detail")
+
+    result = executor.execute("SELECT 1")
+
+    assert not result.success
+    assert result.error_code == "DATABASE_ERROR"
+    assert "private cursor detail" not in result.error_message
+    connection.invalidate.assert_called_once()
+    connection.rollback.assert_called_once()
+    connection_context.__exit__.assert_called_once()
+    engine.connect.assert_called_once()
+
+
 def test_execute_syntax_error(executor):
     result = executor.execute("SELECT FROM WHERE;")
     assert result.success is False
@@ -126,8 +223,8 @@ def test_rejected_query_is_not_sent_to_database():
     from unittest.mock import MagicMock
 
     engine = MagicMock()
-    executor = QueryExecutor(engine=engine, allowed_tables={"orders"})
-    result = executor.execute("SELECT 1; DELETE FROM orders")
+    executor = QueryExecutor(engine=engine, allowed_tables={"arxiv_papers"})
+    result = executor.execute("SELECT 1; DELETE FROM arxiv_papers")
 
     assert result.success is False
     assert result.error_code == "MULTIPLE_STATEMENTS"
@@ -141,7 +238,7 @@ def test_table_query_is_rejected_if_schema_introspection_fails():
     schema_inspector = MagicMock()
     schema_inspector.introspect.side_effect = SQLAlchemyError("private connection detail")
     executor = QueryExecutor(engine=engine, schema_inspector=schema_inspector)
-    result = executor.execute("SELECT * FROM orders")
+    result = executor.execute("SELECT * FROM arxiv_papers")
 
     assert result.success is False
     assert result.error_code == "SCHEMA_LOOKUP_ERROR"
@@ -159,14 +256,12 @@ def test_nested_cte_catalog_table_bypass_never_reaches_database():
     schema_inspector = MagicMock()
     schema_inspector.introspect.return_value = SimpleNamespace(
         tables={table: object() for table in (
-            "customers", "orders", "order_items", "order_payments", "order_reviews"
+            "arxiv_papers"
         )}
     )
     settings = Settings(
         db=DatabaseSettings(
-            allowed_query_tables=(
-                "customers", "orders", "order_items", "order_payments", "order_reviews"
-            )
+            allowed_query_tables=("arxiv_papers",)
         )
     )
     executor = QueryExecutor(
@@ -195,10 +290,10 @@ def test_public_table_outside_configured_allowlist_is_rejected():
     engine = MagicMock()
     schema_inspector = MagicMock()
     schema_inspector.introspect.return_value = SimpleNamespace(
-        tables={"orders": object(), "internal_secrets": object()}
+        tables={"arxiv_papers": object(), "internal_secrets": object()}
     )
     settings = Settings(
-        db=DatabaseSettings(allowed_query_tables=("orders",))
+        db=DatabaseSettings(allowed_query_tables=("arxiv_papers",))
     )
     executor = QueryExecutor(
         settings=settings,
@@ -213,6 +308,94 @@ def test_public_table_outside_configured_allowlist_is_rejected():
     engine.connect.assert_not_called()
 
 
+def test_dataset_context_keeps_olist_and_user_table_allowlists_separate():
+    olist_settings = Settings(
+        db=DatabaseSettings(
+            name="olist",
+            allowed_query_tables=("orders", "customers"),
+        )
+    )
+    user_settings = Settings(
+        db=DatabaseSettings(
+            name="shop-data",
+            allowed_query_tables=("sales",),
+        )
+    )
+    olist_inspector = MagicMock()
+    olist_inspector.introspect.return_value = SimpleNamespace(
+        tables={"orders": object(), "customers": object(), "sales": object()}
+    )
+    user_inspector = MagicMock()
+    user_inspector.introspect.return_value = SimpleNamespace(
+        tables={"orders": object(), "customers": object(), "sales": object()}
+    )
+    olist_engine = MagicMock()
+    user_engine = MagicMock()
+    olist_executor = QueryExecutor(
+        settings=olist_settings,
+        engine=olist_engine,
+        schema_inspector=olist_inspector,
+    )
+    user_executor = QueryExecutor(
+        settings=user_settings,
+        engine=user_engine,
+        schema_inspector=user_inspector,
+    )
+    olist_context = DatasetContext.from_settings(olist_settings)
+    user_context = DatasetContext.from_settings(user_settings)
+
+    olist_result = olist_executor.validate_query(
+        "SELECT o.order_id, c.customer_id FROM orders o "
+        "JOIN customers c ON c.customer_id = o.customer_id",
+        dataset_context=olist_context,
+    )
+    user_result = user_executor.validate_query(
+        "SELECT sale_id FROM sales",
+        dataset_context=user_context,
+    )
+    user_rejects_olist = user_executor.validate_query(
+        "SELECT * FROM orders",
+        dataset_context=user_context,
+    )
+    mismatched_context = olist_executor.execute(
+        "SELECT * FROM sales",
+        dataset_context=user_context,
+    )
+
+    assert olist_context.mode == "olist"
+    assert user_context.mode == "user"
+    assert olist_result.valid
+    assert olist_result.referenced_tables == ("customers", "orders")
+    assert user_result.valid
+    assert not user_rejects_olist.valid
+    assert user_rejects_olist.error_code == SQLValidationCode.FORBIDDEN_TABLE
+    assert not mismatched_context.success
+    assert mismatched_context.error_code == SQLValidationCode.DATASET_CONTEXT_MISMATCH.value
+    olist_engine.connect.assert_not_called()
+    user_engine.connect.assert_not_called()
+
+
+def test_execute_uses_matching_olist_context_for_authorized_join():
+    executor, engine, connection, _ = _mock_executor(
+        allowed_tables=("orders", "customers"),
+        database_name="olist",
+    )
+    dataset_context = DatasetContext.from_settings(executor.settings)
+
+    result = executor.execute(
+        "SELECT o.order_id, c.customer_id FROM orders o "
+        "JOIN customers c ON c.customer_id = o.customer_id",
+        dataset_context=dataset_context,
+    )
+
+    executed_sql = connection.execute.call_args_list[-1].args[0].text
+    assert result.success
+    assert "public.orders" in executed_sql
+    assert "public.customers" in executed_sql
+    assert result.error_code is None
+    engine.connect.assert_called_once()
+
+
 def test_injected_table_set_cannot_expand_configured_allowlist():
     from unittest.mock import MagicMock
 
@@ -220,7 +403,7 @@ def test_injected_table_set_cannot_expand_configured_allowlist():
 
     engine = MagicMock()
     settings = Settings(
-        db=DatabaseSettings(allowed_query_tables=("orders",))
+        db=DatabaseSettings(allowed_query_tables=("arxiv_papers",))
     )
     executor = QueryExecutor(
         settings=settings,

@@ -5,16 +5,16 @@ executor = QueryExecutor()
 
 print("=== SQL SECURITY VALIDATION ===")
 tests = [
-    ("DROP TABLE orders", False),
-    ("DELETE FROM orders", False),
-    ("UPDATE orders SET order_status='x'", False),
-    ("INSERT INTO orders VALUES (1)", False),
-    ("TRUNCATE orders", False),
-    ("ALTER TABLE orders ADD COLUMN x INT", False),
+    ("DROP TABLE arxiv_papers", False),
+    ("DELETE FROM arxiv_papers", False),
+    ("UPDATE arxiv_papers SET title='x'", False),
+    ("INSERT INTO arxiv_papers VALUES (1)", False),
+    ("TRUNCATE arxiv_papers", False),
+    ("ALTER TABLE arxiv_papers ADD COLUMN x INT", False),
     ("SELECT 1; SELECT 2", False),
     ("", False),
-    ("SELECT COUNT(*) FROM orders", True),
-    ("WITH cte AS (SELECT * FROM orders) SELECT COUNT(*) FROM cte", True),
+    ("SELECT COUNT(*) FROM arxiv_papers", True),
+    ("WITH cte AS (SELECT * FROM arxiv_papers) SELECT COUNT(*) FROM cte", True),
 ]
 all_pass = True
 for sql, expected_valid in tests:
@@ -27,11 +27,11 @@ for sql, expected_valid in tests:
 print()
 print("=== LIVE QUERY EXECUTION ===")
 live_queries = [
-    "SELECT COUNT(*) AS total_orders FROM orders",
-    "SELECT ROUND(AVG(review_score),2) AS avg_score FROM order_reviews",
-    "SELECT order_status, COUNT(*) AS cnt FROM orders GROUP BY order_status ORDER BY cnt DESC",
-    "SELECT customer_state, COUNT(*) AS cnt FROM customers GROUP BY customer_state ORDER BY cnt DESC LIMIT 5",
-    "SELECT ROUND(SUM(price),2) AS total_revenue FROM order_items",
+    "SELECT COUNT(*) AS total_papers FROM arxiv_papers",
+    "SELECT categories, COUNT(*) AS cnt FROM arxiv_papers GROUP BY categories ORDER BY cnt DESC LIMIT 5",
+    "SELECT EXTRACT(YEAR FROM update_date) AS update_year, COUNT(*) FROM arxiv_papers GROUP BY update_year",
+    "SELECT COUNT(*) AS with_doi FROM arxiv_papers WHERE doi IS NOT NULL",
+    "SELECT id, title FROM arxiv_papers ORDER BY update_date DESC LIMIT 5",
 ]
 for sql in live_queries:
     r = executor.execute(sql)

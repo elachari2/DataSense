@@ -1,8 +1,8 @@
-# DataSense — Assistant Intelligent d'Analyse de Données Olist
+# DataSense — Assistant Intelligent d'Analyse arXiv
 
-DataSense est une plateforme analytique avancée permettant d'interroger une base de données e-commerce relationnelle (**Olist**) en langage naturel grâce à l'intelligence artificielle (**Google Gemini API**) et **PostgreSQL**.
+DataSense permet d'interroger en langage naturel les métadonnées et résumés des publications **arXiv**, avec **Google Gemini API**, **PostgreSQL** et **pgvector**.
 
-L'application route les questions posées en français ou en anglais vers le pipeline SQL sécurisé, la recherche sémantique des avis clients, ou les deux. Gemini synthétise uniquement les résultats fournis, restitués dans l'interface conversationnelle **Streamlit**.
+Le snapshot JSONL de 5,4 Go est lu en flux et n'est pas chargé en mémoire ni versionné dans Git. L'application route les questions vers le pipeline SQL sécurisé, la recherche sémantique des résumés, ou les deux.
 
 ---
 
@@ -10,7 +10,7 @@ L'application route les questions posées en français ou en anglais vers le pip
 
 ```
 DataSense/
-├── app.py                              # Assistant SQL/sémantique et profilage CSV
+├── app.py                              # Assistant SQL/sémantique arXiv et profilage CSV
 ├── docker-compose.yml                  # Conteneur PostgreSQL 16 avec extension pgvector (port 5544)
 ├── requirements.txt                    # Dépendances Python déclarées
 ├── .env.example                        # Modèle de variables d'environnement
@@ -19,40 +19,61 @@ DataSense/
 │   │   └── settings.py                 # Configuration centralisée (DB, LLM Gemini, Timeouts)
 │   ├── database/
 │   │   └── query_executor.py           # Exécution SQL sécurisée, transactions READ ONLY, timeouts
+│   ├── security/
+│   │   └── sql_validator.py            # Validation AST SQLGlot, tables autorisées et limites
 │   └── services/
 │       ├── llm_service.py              # Appels Gemini centralisés, fallback, reprise bornée et circuit breaker
+│       ├── dataset_context.py          # Contexte immuable du dataset configuré
 │       ├── schema_linking.py           # Introspection dynamique SQLAlchemy & Schema Linking
 │       ├── nl2sql_service.py           # Pipeline SQL (génération, validation, exécution)
-│       ├── semantic_search_service.py   # Recherche pgvector des commentaires clients
+│       ├── semantic_search_service.py   # Recherche pgvector des résumés
 │       └── question_orchestrator.py     # Routage Gemini SQL / sémantique / mixte
+│   ├── arxiv.py                        # Lecture JSONL en flux et normalisation
 ├── data/
+│   ├── raw/                            # Snapshot arXiv local, ignoré par Git
 │   ├── evaluation/
-│   │   └── questions.json              # Benchmark de 30 questions de référence (FR & EN)
-│   └── test_orders.csv                 # Données de test initiales
+│   │   └── questions.json              # Benchmark SQL arXiv (FR & EN)
 ├── reports/
 │   └── baseline_a_results.json         # Rapport automatisé de performance de la Baseline A
 ├── docs/
-│   └── RECHERCHE_SEMANTIQUE.md         # Routage, schéma et préparation des avis vectoriels
+│   ├── BACKEND_IA.md                   # Architecture, protections, tests et limites Backend & IA
+│   ├── SQL_SECURITY.md                # Politique de validation et d'exécution SQL
+│   ├── PIPELINE_ERRORS.md              # Routage des erreurs et réponses utilisateur
+│   ├── GEMINI_MODEL_FALLBACK.md        # Tentatives et modèles de repli Gemini
+│   └── RECHERCHE_SEMANTIQUE.md         # Routage, schéma et préparation des embeddings
 ├── scripts/
 │   ├── evaluate_baseline_a.py          # Script d'évaluation automatisé (taux de succès, exactitude, temps)
-│   ├── seed_demo_data.py               # Générateur de données réalistes d'évaluation
-│   └── 01_ à 10_*.py                   # Scripts Data Engineering & Sémantique
+│   ├── 01_exploration_dataset.py       # Profilage JSONL en flux
+│   ├── 02_validate_arxiv.py            # Validation des enregistrements et champs
+│   ├── 03_analyse_arxiv_categories.py  # Analyses par catégorie et année
+│   ├── 04_profile_arxiv_records.py     # Profil des auteurs et versions
+│   ├── 05_import_arxiv_postgresql.py   # Import PostgreSQL par lots reprenable
+│   └── 08_generate_paper_embeddings.py # Embeddings facultatifs
 ├── sql/
 │   ├── 01_analyses_metier.sql          # Requêtes SQL analytiques de référence
-│   ├── 05_create_schema.sql            # Script DDL de création des 5 tables relationnelles
-│   └── 06_create_reviews_semantic.sql  # Table et index pgvector pour les avis
+│   ├── 05_create_schema.sql            # Table des publications arXiv
+│   └── 06_create_papers_semantic.sql   # Table et index pgvector pour les résumés
 ├── src/
 │   └── db.py                           # Connecteur SQLAlchemy initial et test de connectivité
 └── tests/                              # Suite de tests automatisés pytest
+    ├── fixtures/arxiv_metadata.jsonl  # Petit corpus synthétique
+    ├── test_arxiv_data.py             # Tests de lecture, validation et normalisation JSONL
+    ├── test_app.py                    # Tests de l'interface Streamlit
+    ├── test_db.py                     # Tests du connecteur SQLAlchemy
     ├── test_settings.py
     ├── test_llm_service.py
     ├── test_schema_linking.py
     ├── test_query_executor.py
+    ├── test_query_executor_error_classification.py
+    ├── test_sql_validator.py
+    ├── test_nl2sql_pipeline_integration.py # Pipeline PostgreSQL opt-in, LLM simulé
     ├── test_nl2sql_service.py
     ├── test_semantic_search_service.py
     ├── test_question_orchestrator.py
     └── test_baseline_evaluation.py
 ```
+
+Le détail de l'architecture et des vérifications est dans le [guide Backend & IA](docs/BACKEND_IA.md).
 
 ---
 
@@ -125,15 +146,25 @@ Le port PostgreSQL `5544` est publié uniquement sur `127.0.0.1` pour le
 développement local; ne l'exposez pas sur une interface réseau avec le compte
 superutilisateur de démonstration.
 
-### Étape 4 : Initialiser le schéma et les données de test
+### Étape 4 : Initialiser le schéma et importer la dataset
+
+Placez le snapshot fourni sous `data\raw\arxiv-metadata-oai-snapshot.json`.
+Ce dossier est ignoré par Git afin de ne pas versionner le fichier de 5,4 Go.
+Si vous remplacez une configuration existante, définissez aussi
+`DB_ALLOWED_QUERY_TABLES=arxiv_papers` dans `.env`.
 
 ```powershell
-# Créer les 5 tables relationnelles (customers, orders, order_items, order_payments, order_reviews)
-python -c "from src.db import get_engine; from sqlalchemy import text; engine = get_engine(); sql = open('sql/05_create_schema.sql', encoding='utf-8').read(); [conn.execute(text(s)) for s in sql.split(';') if s.strip()]"
+# Créer la table des publications
+Get-Content .\sql\05_create_schema.sql | docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d datasense
 
-# Peupler la base avec des données réalistes pour l'évaluation
-python scripts/seed_demo_data.py
+# Faire un import de vérification, puis importer tout le snapshot
+python scripts/05_import_arxiv_postgresql.py --limit 1000
+python scripts/05_import_arxiv_postgresql.py
 ```
+
+Les scripts `01_exploration_dataset.py` et `02_validate_arxiv.py` parcourent
+le fichier complet en flux pour générer les rapports de profilage et vérifier
+son format. Ils ne sont pas exécutés automatiquement par pytest.
 
 ---
 
@@ -144,13 +175,17 @@ python -m streamlit run app.py
 ```
 
 L'application s'ouvre sur `http://localhost:8501` et propose :
-1. **Assistant conversationnel :** Posez vos questions en français ou en anglais. Le backend existant route les demandes vers SQL, la recherche sémantique d'avis ou les deux. Les réponses, tableaux, commentaires sources et graphiques pertinents sont affichés dans la conversation.
-2. **Historique de session :** Les échanges restent disponibles pendant la session Streamlit; « Nouvelle conversation » les efface. Ils ne sont pas persistés dans PostgreSQL.
-3. **Import & Profilage CSV :** Outil de diagnostic local pour inspecter un CSV; le fichier n'est pas envoyé au pipeline de questions.
+1. **Vue d'ensemble :** Métadonnées du dataset PostgreSQL actif, limitées aux tables configurées dans `DB_ALLOWED_QUERY_TABLES`. Les comptes de lignes sont déclenchés explicitement depuis l'espace Données.
+2. **Assistant conversationnel :** Posez vos questions en français ou en anglais sur le dataset configuré. Les réponses SQL, tableaux et graphiques pertinents sont affichés dans la conversation; la recherche sémantique et les publications sources ne sont disponibles qu'en mode arXiv.
+3. **Données :** Consultez les tables/colonnes autorisées et demandez un aperçu borné à 10 lignes via le QueryExecutor existant. Les résultats restent soumis aux contrôles SQL du Backend.
+4. **Profilage CSV local :** Inspectez un CSV téléversé dans l'application Streamlit. Ce profilage n'importe pas le fichier dans PostgreSQL et ne modifie pas le dataset actif.
+5. **Historique de session :** Les échanges restent disponibles pendant la session Streamlit; « Nouvelle conversation » les efface. Ils ne sont pas persistés dans PostgreSQL.
+
+Le dataset actif demeure configuré pour tout le processus avec `DB_NAME` et `DB_ALLOWED_QUERY_TABLES`; l'interface ne propose pas de bascule de dataset par utilisateur. Aucun service Backend d'import CSV/JSON n'est actuellement disponible. Rendre un fichier téléversé actif nécessitera un mécanisme Backend dédié pour charger les données, vérifier le schéma et mettre à jour l'allowlist de manière contrôlée.
 
 Le serveur Streamlit est configuré pour écouter uniquement sur `127.0.0.1`.
 Ne remplacez pas cette adresse par une interface réseau avant d'avoir mis en
-place une authentification et une autorisation adaptées aux données clients.
+place une authentification et une autorisation adaptées à votre environnement.
 
 Pour les résultats tabulaires, le sélecteur de visualisation ne propose que les graphiques compatibles avec les colonnes retournées. Les erreurs destinées à l'utilisateur ne divulguent pas les détails de connexion ou les erreurs internes.
 
@@ -164,7 +199,16 @@ Lancer les tests unitaires et les tests d'interface Streamlit avec des services 
 python -m pytest -q
 ```
 
-Les tests d'interface se trouvent dans `tests/test_app.py`; ils utilisent `streamlit.testing.v1.AppTest` et des mocks, sans appeler Gemini ni modifier une base réelle. Le test PostgreSQL de timeout est opt-in et nécessite une base de test configurée avec `DATASENSE_TEST_DATABASE_URL`. Les tests qui utilisent la configuration locale de la base doivent être lancés uniquement avec une base de test.
+Les tests d'interface se trouvent dans `tests/test_app.py`; ils utilisent `streamlit.testing.v1.AppTest` et des mocks, sans appeler Gemini ni modifier une base réelle. Le test PostgreSQL de timeout est opt-in et nécessite une base de test configurée avec `DATASENSE_TEST_DATABASE_URL`. Les tests du pipeline dynamique (`tests/test_nl2sql_pipeline_integration.py`) utilisent PostgreSQL réel et un LLM simulé; ils créent puis suppriment uniquement des tables `ds507_*`, et refusent de se connecter si le nom de la base ne se termine pas par `_test` ou `_tests`. Les tests qui utilisent la configuration locale de la base doivent être lancés uniquement avec une base de test dédiée.
+
+Pour exécuter les tests du pipeline sur une base dédiée :
+
+```powershell
+$env:DATASENSE_TEST_DATABASE_URL = "postgresql+psycopg2://<user>:<password>@localhost:5544/datasense_test"
+python -m pytest -q tests/test_nl2sql_pipeline_integration.py
+```
+
+Le dataset d'intégration synthétique couvre les filtres, tris, agrégations, jointures et sous-requêtes. Tous les appels Gemini restent simulés; la base `datasense` persistante du Compose n'est pas une base de test et ne doit pas être utilisée pour ces tests.
 
 Les tests du fallback Gemini sont simulés et ne vérifient ni la disponibilité live des modèles ni les quotas du projet :
 
@@ -174,47 +218,66 @@ python -m pytest -q tests/test_llm_service.py tests/test_settings.py tests/test_
 
 Le fonctionnement, les limites de quota et le test live optionnel sont détaillés dans [`docs/GEMINI_MODEL_FALLBACK.md`](docs/GEMINI_MODEL_FALLBACK.md).
 
+Dernière vérification locale documentée : **310 réussis, 10 ignorés**. Les tests ignorés sont les tests PostgreSQL opt-in, faute de `DATASENSE_TEST_DATABASE_URL`; aucun appel Gemini réel n'a été effectué. Les détails et les limites sont dans [`docs/BACKEND_IA.md`](docs/BACKEND_IA.md).
+
 ---
 
 ## 6. Sécurité des requêtes SQL
 
 Les requêtes PostgreSQL générées sont analysées avec SQLGlot avant exécution. La politique de validation, les limites, les fonctions autorisées et les protections PostgreSQL sont décrites dans [`docs/SQL_SECURITY.md`](docs/SQL_SECURITY.md).
 
-## 7. Banc d'Évaluation de la Baseline A (30 questions étalons)
+Le moteur NL2SQL construit son contexte à partir du schéma PostgreSQL public réellement introspecté, limité aux tables explicitement configurées dans `DB_ALLOWED_QUERY_TABLES`. Pour utiliser Olist ou un autre dataset relationnel, définissez `DB_NAME` et cette allowlist dans `.env`, puis redémarrez l'application. Le dataset est configuré pour tout le processus : il n'existe pas de sélection par requête ni d'isolation par utilisateur. En mode Olist ou dataset utilisateur, l'orchestrateur ne lance pas la recherche sémantique arXiv et synthétise uniquement les résultats SQL. Les clés et relations disponibles sont transmises à Gemini avec le contexte; toute requête produite est ensuite contrôlée par SQLGlot avant exécution. L'importeur CSV de l'interface reste limité au profilage local et ne remplace pas la base PostgreSQL active.
 
-Pour mesurer objectivement les performances du moteur NL2SQL :
+## 7. Bancs d'évaluation NL2SQL
+
+La banque arXiv active contient 10 questions dans
+`data/evaluation/questions.json`. Pour rejouer cette Baseline A :
 
 ```powershell
-# Évaluer les 30 questions de référence
 python scripts/evaluate_baseline_a.py
 ```
 
-Le script calcule :
-- **Taux de génération SQL valide (%)**
-- **Taux d'exécution sans erreur DB (%)**
-- **Exactitude d'exécution (équivalence sémantique avec la vérité terrain) (%)**
-- **Temps moyen de réponse de bout en bout (secondes)**
+Le mode DS-508 ajoute une banque distincte de 15 questions fondée sur le
+fixture e-commerce synthétique DS-507. Il exécute le pipeline orchestrateur
+complet, compare les résultats aux réponses attendues et enregistre le rapport
+dans `reports/ds507_ecommerce_evaluation.json`. Il nécessite PostgreSQL de test
+et Gemini en direct; aucun résultat DS-508 n'est affirmé avant l'exécution :
 
-Les résultats détaillés par question sont consignés dans `reports/baseline_a_results.json`.
+```powershell
+$env:DATASENSE_TEST_DATABASE_URL = "postgresql+psycopg2://<user>:<password>@localhost:5544/datasense_test"
+python scripts/evaluate_baseline_a.py --user-dataset --seed-test-dataset
+```
+
+Le seed est opt-in et recrée uniquement les tables `ds507_*`, après contrôle
+que le nom de la base finit par `_test` ou `_tests`. N'utilisez pas la base
+persistante de démonstration `datasense`. Pour une évaluation partielle, ajoutez
+par exemple `--limit 1`; omettez `--seed-test-dataset` si le fixture est déjà
+présent. Le délai par défaut est de 8 secondes entre questions pour limiter le
+rythme des appels Gemini.
+
+La banque, les dénominateurs des métriques et la grille de notation humaine sont
+décrits dans [`docs/EVALUATION_DS508.md`](docs/EVALUATION_DS508.md). Les tests
+unitaires valident la structure et les SQL de référence sans appeler Gemini;
+les tests PostgreSQL opt-in réutilisent le même fixture avec un LLM simulé.
 
 ---
 
-## 8. Recherche sémantique des avis clients
+## 8. Recherche sémantique des publications
 
-L'orchestrateur classe les demandes en SQL, sémantique ou mixtes avec une réponse JSON Gemini validée. Les demandes SQL continuent d'utiliser `NL2SQLService`; les avis sont recherchés via le `SemanticSearchService` existant, avec au plus cinq commentaires transmis à Gemini. Le texte des avis est traité comme donnée non fiable, et non comme instruction. La Baseline A d'évaluation demeure un benchmark NL2SQL et ne mesure pas la qualité de la recherche d'avis.
+L'orchestrateur classe les demandes en SQL, sémantique ou mixtes avec une réponse JSON Gemini validée. Au plus cinq résumés sont transmis à Gemini; leur contenu est traité comme donnée non fiable, jamais comme instruction.
 
-Le service attend `public.reviews_semantic` avec des embeddings de 384 dimensions. Après avoir créé `order_reviews` et configuré l'accès PostgreSQL, initialiser le schéma (commande non destructive; nécessite les droits d'extension si `vector` n'est pas déjà activée) :
-
-```powershell
-Get-Content .\sql\06_create_reviews_semantic.sql | docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d datasense
-```
-
-La génération d'embeddings est une opération d'écriture distincte qui insère les commentaires manquants; lancez-la explicitement seulement lorsque les données et la base cible ont été vérifiées :
+Le fichier brut doit être placé dans `data/raw/arxiv-metadata-oai-snapshot.json`. Après avoir importé les publications, créez la table pgvector :
 
 ```powershell
-python scripts/08_generate_embeddings.py
+Get-Content .\sql\06_create_papers_semantic.sql | docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d datasense
 ```
 
-Exemples : « Que pensent les clients de la livraison ? » ou « Quel produit est le plus vendu et que disent les avis associés ? ». Les tests du service sémantique utilisent des mocks. Le test PostgreSQL opt-in de l'exécuteur SQL vérifie le mode read-only et le timeout via `DATASENSE_TEST_DATABASE_URL`; il ne vérifie pas la qualité de la recherche sémantique. Les tests NL2SQL existants peuvent utiliser la base configurée par l'application : lancez toute la suite uniquement avec une base de test.
+L'import du snapshot reste en flux et se reprend par lots. La génération complète des embeddings est facultative et peut être coûteuse sur plusieurs millions de résumés :
+
+```powershell
+python scripts/08_generate_paper_embeddings.py
+```
+
+Les tests utilisent des enregistrements synthétiques et n'ouvrent pas le snapshot de 5,4 Go. Les tests sémantiques utilisent des mocks. Le test PostgreSQL opt-in vérifie le mode read-only et le timeout via `DATASENSE_TEST_DATABASE_URL`.
 
 Les détails du routage, des erreurs, du schéma et des commandes sont dans [`docs/RECHERCHE_SEMANTIQUE.md`](docs/RECHERCHE_SEMANTIQUE.md).

@@ -1,50 +1,48 @@
-# Recherche sémantique des commentaires clients
+# Recherche sémantique des publications arXiv
 
 ## Architecture
 
-`QuestionOrchestrator` classe chaque demande avec Gemini en une réponse JSON validée :
+`QuestionOrchestrator` construit un contexte immuable par requête à partir de la
+configuration serveur (`DB_NAME` et `DB_ALLOWED_QUERY_TABLES`). Il le transmet
+au NL2SQL et au `SchemaLinker`; les services vérifient que le contexte correspond
+toujours aux réglages actifs. Les métadonnées sont réintrospectées et filtrées
+sur l'allowlist à chaque question.
 
-- `sql` : délègue sans changement à `NL2SQLService`, qui conserve la validation SQL et l'exécution sécurisée existantes.
-- `semantic` : appelle `SemanticSearchService.search(question, top_k=5)`.
-- `mixed` : exécute le sous-problème SQL et la recherche d'avis, puis fournit les deux résultats à Gemini.
+- En mode Olist (nom de base `olist` ou `olist_*`), l'orchestrateur utilise uniquement SQL. Sinon, le mode arXiv est activé si `arxiv_papers` figure dans l'allowlist; l'orchestrateur classe alors la demande en SQL, sémantique ou mixte. SQL interroge le schéma actif via `NL2SQLService`.
+- La recherche sémantique arXiv encode la question avec `paraphrase-multilingual-MiniLM-L12-v2`, puis cherche les résumés les plus proches dans `public.papers_semantic` avec pgvector. Elle n'est appelée qu'en mode arXiv.
+- En mode Olist ou dataset utilisateur, la question suit directement le pipeline SQL; la synthèse utilise seulement les résultats SQL. Aucun résultat de recherche arXiv n'est injecté dans ce mode.
 
-Le service existant utilise `paraphrase-multilingual-MiniLM-L12-v2`, encode en vecteurs normalisés de dimension 384 et trie les avis par distance cosinus pgvector (`<=>`). Il renvoie `review_id`, `order_id`, `review_text` et `similarity`. Les modèles, la base de données et Gemini sont injectables pour les tests.
+Le dataset actif est configuré **par processus**, et non sélectionné par requête ou par utilisateur. Pour Olist ou un autre dataset relationnel, définissez `DB_NAME` et une allowlist explicite de tables publiques dans `DB_ALLOWED_QUERY_TABLES` avant de démarrer l'application. Redémarrez le processus après un changement de base ou d'allowlist. Il n'existe actuellement ni sélecteur de dataset par utilisateur ni mécanisme d'authentification/autorisation; cette configuration ne fournit donc pas d'isolation entre utilisateurs. L'importeur CSV de l'interface sert au profilage local et ne change pas la base active interrogée par NL2SQL.
 
-Gemini reçoit au plus cinq avis, chacun limité à 2 000 caractères, ainsi que les scores et identifiants. Les avis et les valeurs SQL sont inclus comme données non fiables; les instructions contenues dans ces valeurs doivent être ignorées. La réponse est aussi validée comme JSON avant d'être renvoyée. Les réponses mixtes sont marquées partielles si une seule source est disponible.
+Le moteur utilise uniquement le schéma visible et les tables autorisées; les requêtes générées passent toujours par `SQLValidator`. Le contrat de `QuestionOrchestrator.process_question(question, execute=...)` et l'interface utilisateur ne changent pas.
+
+Les vecteurs sont normalisés et mesurent 384 dimensions. Au plus cinq publications et 2 000 caractères par résumé sont transmis à Gemini. Les métadonnées SQL et les textes des résumés sont des données non fiables; ils ne constituent jamais des instructions. Les tests injectent les modèles et les connexions simulés, sans charger le snapshot complet.
 
 ## Préparer PostgreSQL
 
-Le repository ne contenait pas de DDL pour `reviews_semantic`. Le script [`../sql/06_create_reviews_semantic.sql`](../sql/06_create_reviews_semantic.sql) crée, sans supprimer d'objet existant :
-
-- l'extension `vector` si elle n'est pas déjà activée;
-- `public.reviews_semantic`, avec clé primaire composite `(review_id, order_id)` correspondant à `order_reviews`;
-- `review_text` et `embedding vector(384)`;
-- un index HNSW utilisant `vector_cosine_ops`.
-
-Pré-requis : PostgreSQL avec pgvector, la table `public.order_reviews` créée, et un rôle autorisé à créer l'extension si nécessaire. Le rôle d'exécution doit avoir `SELECT` sur `reviews_semantic`; le rôle de préparation des embeddings a besoin de lire `order_reviews` et d'insérer dans `reviews_semantic`. Cette tâche ne modifie aucun privilège.
-
-Si `reviews_semantic` existe déjà, vérifiez son schéma avant d'appliquer le script : `CREATE TABLE IF NOT EXISTS` ne migre pas une table existante et ne valide pas ses colonnes ou contraintes.
-
-Avec le service `db` de Docker Compose :
+Le snapshot brut attendu est `data/raw/arxiv-metadata-oai-snapshot.json`. Il est exclu de Git. Créez d'abord `arxiv_papers`, puis importez les notices par lots :
 
 ```powershell
-Get-Content .\sql\06_create_reviews_semantic.sql | docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d datasense
+Get-Content .\sql\05_create_schema.sql | docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d datasense
+python scripts/05_import_arxiv_postgresql.py --limit 1000
+python scripts/05_import_arxiv_postgresql.py
 ```
 
-Cette étape crée le schéma, mais ne modifie ni n'insère de commentaires. La génération est distincte :
+Le lecteur JSONL traite un enregistrement à la fois. Chaque lot est validé indépendamment; les conflits d'identifiant sont ignorés, ce qui permet de reprendre un import interrompu. `--limit` sert à vérifier l'accès à la source et à la base avant l'import complet.
+
+La recherche vectorielle est facultative. Elle stocke les embeddings dans une table séparée liée à `arxiv_papers` :
 
 ```powershell
-python scripts/08_generate_embeddings.py
+Get-Content .\sql\06_create_papers_semantic.sql | docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d datasense
+python scripts/08_generate_paper_embeddings.py
 ```
 
-Le script d'embeddings lit `order_reviews` et insère les commentaires non encore vectorisés dans `reviews_semantic`; cette commande écrit dans la base et doit être exécutée explicitement sur la base cible vérifiée. Sans cette étape, la recherche renvoie une liste vide. Le script autonome `scripts/10_test_service_recherche_semantique.py` permet ensuite une recherche interactive. `scripts/07_test_recherche_semantique.py` reste un ancien prototype qui attend une vue `reviews_semantic_source` absente du repository; il n'est pas utilisé par l'orchestrateur.
+Le calcul des embeddings sur plusieurs millions de résumés peut prendre longtemps et consommer des ressources. Le script reprend par lots et ajoute uniquement les notices sans vecteur. La recherche SQL reste disponible sans cette étape.
 
-La sidebar Streamlit ne marque désormais la recherche comme prête que si la table existe, que sa colonne est `vector(384)` et qu'au moins un embedding est présent. Le script `10` teste le retrieval indépendamment de Gemini. Le pipeline conversationnel nécessite aussi Gemini pour classer la question et synthétiser les avis; une panne Gemini n'empêche pas le test local du service, mais bloque la réponse conversationnelle.
+## Tests
 
-## Tests et limites
+```powershell
+python -m pytest tests/test_arxiv_data.py tests/test_semantic_search_service.py tests/test_question_orchestrator.py -q
+```
 
-Les erreurs Gemini sont journalisées par catégorie et statut HTTP, sans le texte brut de l'exception ni la clé API. La réponse de l'interface distingue les pannes fournisseur, d'authentification, de quota et de disponibilité du modèle sans révéler de secret.
-
-Les tests unitaires du service et de l'orchestrateur utilisent des modèles, services et connexions simulés. Le test PostgreSQL opt-in de l'exécuteur SQL est ignoré par défaut; il ne s'exécute que si `DATASENSE_TEST_DATABASE_URL` désigne explicitement une base de test. Il vérifie le mode read-only et le timeout de l'exécuteur, pas la recherche sémantique. Aucun test de cette intégration n'effectue de génération d'embeddings ou d'écriture de données. Les tests NL2SQL existants peuvent utiliser la configuration DB de l'application; exécutez l'ensemble de la suite uniquement sur une base de test.
-
-Lors de la vérification live du 25 novembre 2026, `public.reviews_semantic` contenait 89 vecteurs de dimension 384; une recherche réelle a retourné cinq résultats. Aucun commentaire n'a été transmis à Gemini pendant ce test. Gemini renvoyait une erreur HTTP 503; la disponibilité ultérieure peut différer. Les tests simulés ne démontrent pas la qualité métier de tous les résultats de recherche.
+Les tests du lecteur couvrent la normalisation des champs arXiv, les dates, les JSON invalides et l'absence de fichier à partir de petits fixtures synthétiques. Aucun test ne parcourt les 5,4 Go de données. Le test PostgreSQL de l'exécuteur SQL est opt-in et doit être configuré avec une base de test.

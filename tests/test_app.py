@@ -33,7 +33,14 @@ def _sql_response(data=None, success=True, status="success"):
     )
 
 
-def _load_app(monkeypatch, response=None, error=None):
+def _load_app(
+    monkeypatch,
+    response=None,
+    error=None,
+    page="Assistant",
+    database_name="datasense",
+    allowed_tables=("arxiv_papers",),
+):
     service = MagicMock()
     if error is not None:
         service.process_question.side_effect = error
@@ -47,7 +54,34 @@ def _load_app(monkeypatch, response=None, error=None):
     monkeypatch.setattr("src.db.test_connection", lambda: ("PostgreSQL", True))
     monkeypatch.setattr(
         "backend.config.settings.get_settings",
-        lambda: SimpleNamespace(llm=SimpleNamespace(model="test-model")),
+        lambda: SimpleNamespace(
+            db=SimpleNamespace(
+                name=database_name,
+                allowed_query_tables=allowed_tables,
+            ),
+            llm=SimpleNamespace(model="test-model"),
+        ),
+    )
+    schema_tables = {
+        table_name: SimpleNamespace(
+            name=table_name,
+            description="Table de test",
+            columns={
+                "id": SimpleNamespace(
+                    type_name="integer",
+                    nullable=False,
+                    is_primary_key=True,
+                    description="Identifiant",
+                )
+            },
+            foreign_keys=[],
+        )
+        for table_name in allowed_tables
+    }
+    schema = SimpleNamespace(tables=schema_tables)
+    monkeypatch.setattr(
+        "backend.services.schema_linking.SchemaInspector.introspect",
+        lambda self, force_refresh=False: schema,
     )
     readiness = SimpleNamespace(
         table_exists=True,
@@ -60,7 +94,9 @@ def _load_app(monkeypatch, response=None, error=None):
         "backend.services.semantic_search_service.get_semantic_search_service",
         lambda: semantic_service,
     )
-    app = AppTest.from_file(str(APP_PATH)).run()
+    app = AppTest.from_file(str(APP_PATH))
+    app.session_state["workspace_page"] = page
+    app.run()
     return app, service
 
 
@@ -69,8 +105,108 @@ def test_app_loads_chat_input_and_examples_without_external_services(monkeypatch
 
     assert not app.exception
     assert len(app.chat_input) == 1
-    assert any("Exemples de questions" in item.value for item in app.info)
+    assert app.button(key="example_0").label.startswith("Combien")
     service.process_question.assert_not_called()
+
+
+def test_dashboard_shows_metadata_for_the_configured_dataset(monkeypatch):
+    app, service = _load_app(monkeypatch, page="Vue d’ensemble")
+
+    assert not app.exception
+    assert len(app.chat_input) == 0
+    assert any(
+        item.label == "Tables disponibles" and item.value == "1"
+        for item in app.metric
+    )
+    assert any(
+        item.label == "Colonnes" and item.value == "1"
+        for item in app.metric
+    )
+    service.process_question.assert_not_called()
+
+
+def test_olist_mode_shows_olist_examples_without_arxiv_health_status(
+    monkeypatch,
+):
+    app, _ = _load_app(
+        monkeypatch,
+        page="Assistant",
+        database_name="olist",
+        allowed_tables=("orders",),
+    )
+
+    assert any("commandes" in button.label for button in app.button)
+    assert not any(
+        "papers_semantic" in item.value
+        for item in app.warning
+        if isinstance(item.value, str)
+    )
+
+
+def test_data_page_distinguishes_local_csv_profile_from_active_dataset(
+    monkeypatch,
+):
+    app, _ = _load_app(monkeypatch, page="Données")
+
+    assert not app.exception
+    assert any(
+        "ne l’ajoute pas à PostgreSQL" in item.value for item in app.info
+    )
+    assert any(
+        item.label == "Choisir un fichier CSV" for item in app.file_uploader
+    )
+
+
+def test_row_count_uses_query_executor_with_active_dataset_context(monkeypatch):
+    executor = MagicMock()
+    executor.execute.return_value = QueryResult(
+        sql='SELECT COUNT(*) AS row_count FROM public."arxiv_papers"',
+        success=True,
+        data=pd.DataFrame({"row_count": [42]}),
+        row_count=1,
+        column_names=["row_count"],
+    )
+    monkeypatch.setattr(
+        "backend.database.query_executor.get_query_executor",
+        lambda: executor,
+    )
+    app, _ = _load_app(monkeypatch, page="Données")
+
+    app.button(key="count_dataset_rows").click().run()
+
+    executor.execute.assert_called_once()
+    sql, = executor.execute.call_args.args
+    context = executor.execute.call_args.kwargs["dataset_context"]
+    assert 'FROM public."arxiv_papers"' in sql
+    assert context.database_name == "datasense"
+    assert any(item.label == "Lignes" and item.value == "42" for item in app.metric)
+
+
+def test_table_preview_uses_query_executor_with_active_dataset_context(
+    monkeypatch,
+):
+    executor = MagicMock()
+    executor.execute.return_value = QueryResult(
+        sql='SELECT * FROM public."arxiv_papers" LIMIT 10',
+        success=True,
+        data=pd.DataFrame({"paper_id": [1]}),
+        row_count=1,
+        column_names=["paper_id"],
+    )
+    monkeypatch.setattr(
+        "backend.database.query_executor.get_query_executor",
+        lambda: executor,
+    )
+    app, _ = _load_app(monkeypatch, page="Données")
+
+    app.button(key="load_table_preview").click().run()
+
+    executor.execute.assert_called_once()
+    sql, = executor.execute.call_args.args
+    context = executor.execute.call_args.kwargs["dataset_context"]
+    assert 'FROM public."arxiv_papers" LIMIT 10' in sql
+    assert context.database_name == "datasense"
+    assert len(app.dataframe) >= 1
 
 
 def test_gemini_health_check_displays_the_model_that_succeeded(monkeypatch):
@@ -94,7 +230,7 @@ def test_gemini_health_check_displays_the_model_that_succeeded(monkeypatch):
 
 def test_quick_example_submits_once_to_the_backend(monkeypatch):
     response = NL2SQLResponse(
-        question="Combien de commandes ont été livrées en 2018 ?",
+        question="Combien de publications ont été mises à jour en 2020 ?",
         status="success",
         intent="sql",
         explanation="Résultat calculé.",
@@ -104,7 +240,7 @@ def test_quick_example_submits_once_to_the_backend(monkeypatch):
     app.button(key="example_0").click().run()
 
     service.process_question.assert_called_once_with(
-        "Combien de commandes ont été livrées en 2018 ?",
+        "Combien de publications ont été mises à jour en 2020 ?",
         execute=True,
     )
 
@@ -142,7 +278,7 @@ def test_user_can_enable_a_relevant_bar_chart(monkeypatch):
 
 def test_chart_is_not_suggested_for_high_cardinality_categories(monkeypatch):
     data = pd.DataFrame(
-        {"order_id": [f"order-{index}" for index in range(31)], "total": range(31)}
+        {"arxiv_id": [f"paper-{index}" for index in range(31)], "total": range(31)}
     )
     app, _ = _load_app(monkeypatch, response=_sql_response(data))
 
@@ -151,29 +287,29 @@ def test_chart_is_not_suggested_for_high_cardinality_categories(monkeypatch):
     assert len(app.selectbox) == 0
 
 
-def test_semantic_question_renders_answer_and_review_evidence(monkeypatch):
+def test_semantic_question_renders_answer_and_paper_evidence(monkeypatch):
     response = NL2SQLResponse(
-        question="Que disent les avis ?",
+        question="Que disent les résumés ?",
         status="success",
         intent="semantic",
         answer="Les clients mentionnent des retards.",
         semantic_results=[
             {
-                "review_id": "review-1",
-                "order_id": "order-1",
-                "review_text": "Livraison arrivée en retard.",
+                "arxiv_id": "2401.00001",
+                "title": "Efficient neural networks",
+                "abstract": "Les réseaux neuronaux sont étudiés.",
                 "similarity": 0.84,
             }
         ],
     )
     app, service = _load_app(monkeypatch, response=response)
 
-    app.chat_input[0].set_value("Que disent les avis ?").run()
+    app.chat_input[0].set_value("Que disent les résumés ?").run()
 
     service.process_question.assert_called_once()
     assert any("Les clients mentionnent des retards." in item.value for item in app.markdown)
-    assert any(item.label == "Commentaires clients retrouvés" for item in app.expander)
-    assert any("Livraison arrivée en retard." in item.value for item in app.text)
+    assert any(item.label == "Articles pertinents" for item in app.expander)
+    assert any("Les réseaux neuronaux sont étudiés." in item.value for item in app.text)
 
 
 def test_mixed_question_renders_sql_table_and_semantic_evidence(monkeypatch):
@@ -182,15 +318,15 @@ def test_mixed_question_renders_sql_table_and_semantic_evidence(monkeypatch):
     sql_response.answer = "Les avis associés évoquent la livraison."
     sql_response.semantic_results = [
         {
-            "review_id": "review-1",
-            "order_id": "order-1",
-            "review_text": "Livraison rapide.",
+            "arxiv_id": "2401.00001",
+            "title": "Efficient neural networks",
+            "abstract": "Les résumés discutent des réseaux neuronaux.",
             "similarity": 0.92,
         }
     ]
     app, service = _load_app(monkeypatch, response=sql_response)
 
-    app.chat_input[0].set_value("Quel produit et que disent les avis ?").run()
+    app.chat_input[0].set_value("Quel sujet et que disent les résumés ?").run()
 
     service.process_question.assert_called_once()
     assert len(app.dataframe) == 1
@@ -198,7 +334,7 @@ def test_mixed_question_renders_sql_table_and_semantic_evidence(monkeypatch):
         "Les avis associés évoquent la livraison." in item.value
         for item in app.markdown
     )
-    assert any("Livraison rapide." in item.value for item in app.text)
+    assert any("Les résumés discutent des réseaux neuronaux." in item.value for item in app.text)
 
 
 def test_new_conversation_clears_session_history(monkeypatch):
@@ -280,7 +416,7 @@ def test_semantic_search_failure_has_actionable_safe_message(monkeypatch):
 
     app.chat_input[0].set_value("Que disent les avis ?").run()
 
-    assert any("public.reviews_semantic" in item.value for item in app.error)
+    assert any("public.papers_semantic" in item.value for item in app.error)
     assert all("private relation detail" not in item.value for item in app.error)
 
 

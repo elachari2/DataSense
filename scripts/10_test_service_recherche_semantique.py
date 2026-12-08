@@ -23,7 +23,7 @@ def main():
         print("Erreur : la question ne peut pas être vide.")
         return
 
-    top_k_input = input("Nombre de commentaires à retourner [5] : ").strip()
+    top_k_input = input("Nombre d'articles à retourner [5] : ").strip()
 
     try:
         top_k = int(top_k_input) if top_k_input else 5
@@ -37,22 +37,18 @@ def main():
         print("-" * 65)
 
         if not results:
-            print("Aucun commentaire trouvé.")
+            print("Aucun article pertinent trouvé.")
             return
 
         for index, result in enumerate(results, start=1):
             print(f"\n{index}. Similarité : {result['similarity']:.4f}")
-            print(f"Review ID : {result['review_id']}")
-            print(f"Order ID : {result['order_id']}")
-            print(f"Commentaire : {result['review_text']}")
+            print(f"arXiv ID : {result['arxiv_id']}")
+            print(f"Titre : {result['title']}")
+            print(f"Résumé : {result['abstract']}")
 
         print(f"\nNombre de résultats : {len(results)}")
 
     except ValueError as error:
         print(f"\nErreur de saisie : {error}")
-    except Exception as error:
-        print(f"\nErreur pendant la recherche : {error}")
-
-
 if __name__ == "__main__":
     main()

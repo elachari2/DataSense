@@ -1,68 +1,36 @@
 from pathlib import Path
 import sys
 
-from sentence_transformers import SentenceTransformer
-from sqlalchemy import text
-from pgvector.sqlalchemy import Vector
-
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from src.db import get_engine
+from backend.services.semantic_search_service import get_semantic_search_service
 
-MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
 
-QUESTION = input("\nSaisissez votre question en français : ").strip()
+def main() -> None:
+    service = get_semantic_search_service()
+    readiness = service.readiness()
+    print(f"Semantic table exists: {readiness.table_exists}")
+    print(f"Embeddings available: {readiness.has_embeddings}")
+    print(f"Embedding dimension: {readiness.embedding_dimension}")
 
-if not QUESTION:
-    raise ValueError("La question ne peut pas être vide.")
-print("=" * 65)
-print("DATASENSE - TEST DE RECHERCHE SEMANTIQUE AVEC PGVECTOR")
-print("=" * 65)
+    if not readiness.ready:
+        raise RuntimeError(
+            "Paper search is not ready. Create papers_semantic and generate "
+            "384-dimensional embeddings first."
+        )
 
-print("\nChargement du modèle...")
-model = SentenceTransformer(MODEL_NAME)
+    question = input("Question sur les publications : ").strip()
+    if not question:
+        raise ValueError("La question ne peut pas être vide.")
 
-print("\nQuestion :", QUESTION)
+    for rank, paper in enumerate(service.search(question), start=1):
+        print(
+            f"\n{rank}. {paper['title']} "
+            f"(arXiv:{paper['arxiv_id']}, similarité={paper['similarity']:.4f})"
+        )
+        print(paper["abstract"])
 
-query_embedding = model.encode(
-    QUESTION,
-    normalize_embeddings=True
-).tolist()
 
-engine = get_engine()
-
-sql = text("""
-    SELECT
-        review_id,
-        order_id,
-        review_text,
-        1 - (embedding <=> :embedding) AS similarity
-    FROM reviews_semantic
-    WHERE embedding IS NOT NULL
-    ORDER BY embedding <=> :embedding
-    LIMIT 5
-""").bindparams(
-    __import__("sqlalchemy").bindparam(
-        "embedding",
-        type_=Vector(384)
-    )
-)
-
-with engine.connect() as conn:
-    results = conn.execute(
-        sql,
-        {"embedding": query_embedding}
-    ).fetchall()
-
-print("\nTOP 5 COMMENTAIRES LES PLUS PERTINENTS")
-print("-" * 65)
-
-for i, row in enumerate(results, 1):
-    print(f"\n{i}. Similarité : {row.similarity:.4f}")
-    print(f"Commentaire : {row.review_text}")
-    print(f"Review ID : {row.review_id}")
-
-engine.dispose()
-
-print("\nRecherche terminée.")
+if __name__ == "__main__":
+    main()

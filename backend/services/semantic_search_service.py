@@ -31,7 +31,7 @@ class SemanticSearchReadiness:
 
 
 class SemanticSearchService:
-    """Generates question embeddings and retrieves similar customer reviews."""
+    """Generates question embeddings and retrieves similar arXiv abstracts."""
 
     def __init__(self, engine=None, model=None):
         # Dependencies can be injected to make automated tests independent
@@ -57,7 +57,7 @@ class SemanticSearchService:
         """Check the semantic table, vector column dimension, and stored vectors."""
         with self._get_engine().connect() as conn:
             relation = conn.execute(
-                text("SELECT to_regclass('public.reviews_semantic')")
+                text("SELECT to_regclass('public.papers_semantic')")
             ).scalar()
             if relation is None:
                 return SemanticSearchReadiness(False, False, None)
@@ -67,7 +67,7 @@ class SemanticSearchService:
                     """
                     SELECT format_type(att.atttypid, att.atttypmod)
                     FROM pg_attribute AS att
-                    WHERE att.attrelid = to_regclass('public.reviews_semantic')
+                    WHERE att.attrelid = to_regclass('public.papers_semantic')
                       AND att.attname = 'embedding'
                       AND att.attnum > 0
                       AND NOT att.attisdropped
@@ -85,7 +85,7 @@ class SemanticSearchService:
                         """
                         SELECT EXISTS (
                             SELECT 1
-                            FROM public.reviews_semantic
+                            FROM public.papers_semantic
                             WHERE embedding IS NOT NULL
                         )
                         """
@@ -97,15 +97,15 @@ class SemanticSearchService:
 
     def search(self, question: str, top_k: int = 5) -> list[dict[str, Any]]:
         """
-        Search for the most relevant reviews.
+        Search for the most relevant paper abstracts.
 
         Args:
             question: User question, preferably in French.
-            top_k: Maximum number of reviews to return.
+            top_k: Maximum number of papers to return.
 
         Returns:
-            A list of dictionaries containing review_id, order_id,
-            review_text and similarity.
+            A list of dictionaries containing arxiv_id, title, abstract,
+            and similarity.
         """
         if not isinstance(question, str) or not question.strip():
             raise ValueError("La question ne peut pas être vide.")
@@ -124,13 +124,15 @@ class SemanticSearchService:
 
         sql = text("""
             SELECT
-                review_id,
-                order_id,
-                review_text,
-                1 - (embedding <=> :embedding) AS similarity
-            FROM public.reviews_semantic
-            WHERE embedding IS NOT NULL
-            ORDER BY embedding <=> :embedding
+                paper.id AS arxiv_id,
+                paper.title,
+                paper.abstract,
+                1 - (semantic.embedding <=> :embedding) AS similarity
+            FROM public.papers_semantic AS semantic
+            JOIN public.arxiv_papers AS paper
+                ON paper.id = semantic.arxiv_id
+            WHERE semantic.embedding IS NOT NULL
+            ORDER BY semantic.embedding <=> :embedding
             LIMIT :top_k
         """).bindparams(
             bindparam("embedding", type_=Vector(EMBEDDING_DIMENSION)),
@@ -150,9 +152,9 @@ class SemanticSearchService:
 
         return [
             {
-                "review_id": row.review_id,
-                "order_id": row.order_id,
-                "review_text": row.review_text,
+                "arxiv_id": row.arxiv_id,
+                "title": row.title,
+                "abstract": row.abstract,
                 "similarity": float(row.similarity)
             }
             for row in rows

@@ -12,26 +12,16 @@ from backend.services.nl2sql_service import get_nl2sql_service
 svc = get_nl2sql_service()
 
 questions = [
-    # EN simple aggregation
-    "How many orders were placed?",
-    # FR simple aggregation
-    "Combien de commandes au total ont été passées ?",
-    # EN aggregation with join
-    "What is the total revenue from product sales?",
-    # EN filter
-    "How many orders have been delivered?",
-    # FR filter
-    "Combien de commandes ont été annulées ?",
-    # EN temporal
-    "How many orders were delivered in 2018?",
-    # EN GROUP BY
-    "What is the distribution of orders by status?",
-    # EN ranking / TOP N
-    "Which Brazilian states have the highest number of customers?",
-    # FR ranking with revenue
-    "Quels sont les 5 vendeurs ayant généré le plus de chiffre d'affaires ?",
-    # EN multi-table join
-    "What is the average review score for delivered orders?",
+    "How many papers are in the snapshot?",
+    "Combien de publications ont été mises à jour en 2020 ?",
+    "What are the five most frequent arXiv categories?",
+    "Combien d'articles ont un DOI renseigné ?",
+    "How many papers were updated each year?",
+    "Combien de publications sont associées à la catégorie cs.AI ?",
+    "Show five papers about neural networks in the title or abstract.",
+    "Quelle est la moyenne du nombre d'auteurs par publication ?",
+    "What is the earliest and latest update date in the corpus?",
+    "Combien de publications distinctes y a-t-il ?",
 ]
 
 print("=== NL2SQL END-TO-END PIPELINE VERIFICATION ===\n")

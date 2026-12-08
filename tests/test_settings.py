@@ -21,6 +21,7 @@ def test_database_settings():
     assert db.port == int(os.getenv("DB_PORT", "5544"))
     assert db.name == os.getenv("DB_NAME", "datasense")
     assert "postgresql+psycopg2://" in db.url
+    assert db.allowed_query_tables == ("arxiv_papers",)
 
 
 def test_llm_settings():

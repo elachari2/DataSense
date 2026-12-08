@@ -6,16 +6,16 @@ from backend.services.semantic_search_service import SemanticSearchService
 
 class FakeModel:
     def encode(self, question, normalize_embeddings=True):
-        assert question == "retard de livraison"
+        assert question == "réseaux neuronaux"
         assert normalize_embeddings is True
         return [0.1] * 384
 
 
 class FakeRow:
     def __init__(self):
-        self.review_id = "review_001"
-        self.order_id = "order_001"
-        self.review_text = "A entrega chegou com muito atraso."
+        self.arxiv_id = "2401.00001"
+        self.title = "Efficient neural networks"
+        self.abstract = "A study of efficient neural networks."
         self.similarity = 0.82
 
 
@@ -56,12 +56,12 @@ def test_search_returns_expected_results():
         model=FakeModel()
     )
 
-    results = service.search("retard de livraison", top_k=3)
+    results = service.search("réseaux neuronaux", top_k=3)
 
     assert len(results) == 1
-    assert results[0]["review_id"] == "review_001"
-    assert results[0]["order_id"] == "order_001"
-    assert results[0]["review_text"] == "A entrega chegou com muito atraso."
+    assert results[0]["arxiv_id"] == "2401.00001"
+    assert results[0]["title"] == "Efficient neural networks"
+    assert results[0]["abstract"] == "A study of efficient neural networks."
     assert results[0]["similarity"] == pytest.approx(0.82)
 
 
@@ -73,7 +73,7 @@ def test_readiness_checks_table_embeddings_and_vector_dimension():
     engine = MagicMock()
     connection = engine.connect.return_value.__enter__.return_value
     connection.execute.side_effect = [
-        ScalarResult("public.reviews_semantic"),
+        ScalarResult("public.papers_semantic"),
         ScalarResult("vector(384)"),
         ScalarResult(True),
     ]
@@ -117,4 +117,4 @@ def test_search_rejects_invalid_top_k(invalid_top_k):
     )
 
     with pytest.raises(ValueError, match="top_k"):
-        service.search("retard de livraison", top_k=invalid_top_k)
+        service.search("réseaux neuronaux", top_k=invalid_top_k)

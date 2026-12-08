@@ -11,11 +11,11 @@ model = SentenceTransformer(MODEL_NAME)
 
 print("Modèle chargé avec succès.")
 
-# Trois phrases pour tester la correspondance français-portugais
+# Phrases de recherche scientifique en deux langues
 phrases = [
-    "Mon colis est arrivé très en retard.",
-    "Meu pedido chegou muito atrasado.",
-    "Le produit est de très bonne qualité."
+    "Les réseaux neuronaux apprennent des représentations utiles.",
+    "Neural networks learn useful representations.",
+    "Les systèmes distribués coordonnent des calculs à grande échelle."
 ]
 
 print("\nGénération des embeddings...")
@@ -44,11 +44,11 @@ similarity_2 = util.cos_sim(
 
 print("\nRésultats de similarité :")
 print(
-    "Français / Portugais (retard de livraison) :",
+    "Français / anglais (même sujet) :",
     round(similarity_1, 4)
 )
 print(
-    "Français / Français (sujet différent) :",
+    "Français / français (sujet différent) :",
     round(similarity_2, 4)
 )
 

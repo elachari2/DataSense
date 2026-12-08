@@ -119,33 +119,14 @@ def classify_sql_issue(question_id, generated_sql):
     """
     sql = re.sub(r"\s+", " ", generated_sql or "").lower()
 
-    known_issues = {
-        3: (
-            "Check COUNT(*) versus COUNT(DISTINCT customer_unique_id): "
-            "the benchmark asks for customer rows."
-        ),
-        16: (
-            "Check COUNT(DISTINCT customer_unique_id) versus COUNT(*): "
-            "the reference counts customer records by state."
-        ),
-        17: (
-            "Check the COUNT expression and missing LIMIT 5."
-        ),
-        19: (
-            "Manual review: ordering individual item prices may match this "
-            "dataset's top five, but does not implement MAX(price) per product."
-        ),
-    }
-
-    if question_id == 3 and "distinct" in sql:
-        return known_issues[3]
-    if question_id == 16 and "distinct" in sql:
-        return known_issues[16]
-    if question_id == 17 and "limit 5" not in sql:
-        return known_issues[17]
-    if question_id == 19:
-        if "group by" not in sql or "max(" not in sql:
-            return known_issues[19]
+    if question_id == 3 and ("unnest" not in sql or "string_to_array" not in sql):
+        return "Category counts should split the space-separated categories field."
+    if question_id == 5 and ("extract" not in sql or "group by" not in sql):
+        return "Yearly counts should group papers by update_date year."
+    if question_id == 6 and "string_to_array" not in sql:
+        return "Category membership should check the individual space-separated codes."
+    if question_id == 8 and "jsonb_array_length" not in sql:
+        return "The author average should use the parsed authors JSON array."
 
     return None
 
@@ -167,6 +148,7 @@ def main():
     successful_executions = 0
     correct = 0
     failed_executions = 0
+    reference_execution_failures = 0
 
     print("=" * 70)
     print("DATASENSE - BASELINE A EVALUATION V2")
@@ -190,11 +172,17 @@ def main():
         reference_ok = bool(reference_result and reference_result.success)
         generated_ok = bool(generated_result and generated_result.success)
 
+        if generated_ok:
+            successful_executions += 1
+        else:
+            failed_executions += 1
+        if not reference_ok:
+            reference_execution_failures += 1
+
         is_correct = False
         comparison_message = "Execution failed"
 
         if reference_ok and generated_ok:
-            successful_executions += 1
             is_correct, comparison_message = compare_results(
                 reference_result.data,
                 generated_result.data
@@ -202,7 +190,6 @@ def main():
             if is_correct:
                 correct += 1
         else:
-            successful_executions += 1
             if not reference_ok:
                 comparison_message = (
                     "Reference SQL error: "
@@ -247,9 +234,11 @@ def main():
         "total_questions": total,
         "successful_executions": successful_executions,
         "failed_executions": failed_executions,
-	"successful_comparisons": correct,
-	"incorrect_comparisons": total - correct,
-	"correct_results": correct,
+        "generated_execution_attempts": total,
+        "reference_execution_failures": reference_execution_failures,
+        "successful_comparisons": correct,
+        "incorrect_comparisons": total - correct,
+        "correct_results": correct,
         "result_accuracy_percent": round(correct / total * 100, 2) if total else 0,
         "questions": results,
     }

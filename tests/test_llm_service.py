@@ -1,10 +1,13 @@
 """Unit tests for GeminiLLMService with mocks and client tests."""
 
+import socket
 from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
+import httpx2
 import pytest
 from google.genai.errors import ClientError, ServerError
+from urllib3.exceptions import NameResolutionError, ReadTimeoutError
 
 from backend.config.settings import LLMSettings, Settings
 from backend.services.llm_service import (
@@ -105,10 +108,11 @@ def test_primary_429_falls_back_without_repeating_quota_exhausted_model(caplog):
     assert "unit-test-key" not in caplog.text
 
 
-def test_primary_503_falls_back_after_bounded_retry():
+@pytest.mark.parametrize("status", [500, 503])
+def test_server_error_falls_back_after_bounded_retry(status):
     service = _service(max_retries_per_model=0)
     service.client.models.generate_content.side_effect = [
-        _error(ServerError, 503),
+        _error(ServerError, status),
         _response(),
     ]
 
@@ -132,6 +136,137 @@ def test_primary_503_falls_back_after_bounded_retry():
     assert [
         call.kwargs["config"].system_instruction for call in calls
     ] == ["same instruction", "same instruction"]
+
+
+def test_connection_error_falls_back_without_logging_provider_details(caplog):
+    service = _service(
+        fallback_models=("gemini-fallback-a",),
+        max_retries_per_model=0,
+    )
+    service.client.models.generate_content.side_effect = [
+        ConnectionError("private connection detail"),
+        _response(),
+    ]
+
+    result = service.generate("same task")
+
+    assert result.success
+    assert result.model == "gemini-fallback-a"
+    assert result.attempted_models == ("gemini-primary", "gemini-fallback-a")
+    assert result.attempt_count == 2
+    assert "private connection detail" not in caplog.text
+
+
+def test_connection_error_without_fallback_returns_safe_category():
+    service = _service(fallback_models=(), max_retries_per_model=0)
+    service.client.models.generate_content.side_effect = ConnectionError(
+        "private connection detail"
+    )
+
+    result = service.generate("same task")
+
+    assert not result.success
+    assert result.error_code == "GEMINI_CONNECTION_ERROR"
+    assert "private connection detail" not in result.error
+    assert service.client.models.generate_content.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("error_factory", "expected_category"),
+    [
+        (
+            lambda: httpx2.ReadError("private interrupted-read detail"),
+            "GEMINI_CONNECTION_ERROR",
+        ),
+        (
+            lambda: httpx2.WriteError("private interrupted-write detail"),
+            "GEMINI_CONNECTION_ERROR",
+        ),
+        (
+            lambda: httpx2.RemoteProtocolError("private protocol detail"),
+            "GEMINI_CONNECTION_ERROR",
+        ),
+        (
+            lambda: NameResolutionError(
+                "gemini.example",
+                None,
+                socket.gaierror(-2, "private DNS detail"),
+            ),
+            "GEMINI_CONNECTION_ERROR",
+        ),
+        (
+            lambda: ReadTimeoutError(
+                None,
+                "https://gemini.example",
+                "private timeout detail",
+            ),
+            "GEMINI_TIMEOUT",
+        ),
+    ],
+)
+def test_sdk_transport_failures_fall_back_with_bounded_category(
+    error_factory, expected_category, caplog
+):
+    service = _service(
+        fallback_models=("gemini-fallback-a",),
+        max_retries_per_model=0,
+    )
+    service.client.models.generate_content.side_effect = [
+        error_factory(),
+        _response(),
+    ]
+
+    result = service.generate("same task")
+
+    assert result.success
+    assert result.model == "gemini-fallback-a"
+    assert result.attempt_count == 2
+    assert f"category={expected_category}" in caplog.text
+    assert "private" not in caplog.text
+
+
+def test_transport_retry_count_is_bounded_before_trying_fallback(monkeypatch):
+    service = _service(
+        fallback_models=("gemini-fallback-a",),
+        max_retries_per_model=1,
+    )
+    service.client.models.generate_content.side_effect = [
+        httpx2.ReadError("private interrupted-read detail"),
+        httpx2.ReadError("private interrupted-read detail"),
+        _response(),
+    ]
+    sleep = MagicMock()
+    monkeypatch.setattr("backend.services.llm_service.time.sleep", sleep)
+
+    result = service.generate("same task")
+
+    assert result.success
+    assert result.model == "gemini-fallback-a"
+    assert result.attempt_count == 3
+    assert [
+        call.kwargs["model"]
+        for call in service.client.models.generate_content.call_args_list
+    ] == [
+        "gemini-primary",
+        "gemini-primary",
+        "gemini-fallback-a",
+    ]
+    sleep.assert_called_once_with(0.5)
+
+
+def test_unsupported_transport_protocol_does_not_trigger_fallback(caplog):
+    service = _service(max_retries_per_model=2)
+    service.client.models.generate_content.side_effect = httpx2.UnsupportedProtocol(
+        "private unsupported-protocol detail"
+    )
+
+    result = service.generate("same task")
+
+    assert not result.success
+    assert result.error_code == "GEMINI_REQUEST_ERROR"
+    assert result.attempt_count == 1
+    assert service.client.models.generate_content.call_count == 1
+    assert "private unsupported-protocol detail" not in caplog.text
 
 
 def test_short_rate_limit_retries_once_after_retry_after(monkeypatch):
@@ -423,6 +558,7 @@ def test_newer_model_sampling_parameters_are_omitted():
         (403, "GEMINI_AUTHENTICATION_FAILED"),
         (404, "GEMINI_MODEL_UNAVAILABLE"),
         (429, "GEMINI_RATE_LIMITED"),
+        (500, "GEMINI_PROVIDER_UNAVAILABLE"),
         (503, "GEMINI_PROVIDER_UNAVAILABLE"),
     ],
 )

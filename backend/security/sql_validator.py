@@ -24,6 +24,7 @@ class SQLValidationCode(str, Enum):
     QUERY_LIMIT_EXCEEDED = "QUERY_LIMIT_EXCEEDED"
     UNSAFE_QUERY_STRUCTURE = "UNSAFE_QUERY_STRUCTURE"
     SCHEMA_LOOKUP_ERROR = "SCHEMA_LOOKUP_ERROR"
+    DATASET_CONTEXT_MISMATCH = "DATASET_CONTEXT_MISMATCH"
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,8 @@ class _SQLAlchemyPostgresGenerator(Postgres.Generator):
 
 class SQLValidator:
     """Parses PostgreSQL SQL and permits only bounded, read-only SELECT queries."""
+
+    _FORBIDDEN_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
 
     FORBIDDEN_FUNCTIONS = frozenset({
         "pg_sleep",
@@ -84,6 +87,8 @@ class SQLValidator:
         "array_agg", "json_agg", "jsonb_agg", "json_build_object",
         "jsonb_build_object", "current_date", "current_time", "current_timestamp",
         "localtime", "localtimestamp",
+        "jsonb_array_length", "string_to_array", "unnest", "to_tsvector",
+        "plainto_tsquery", "match_against", "extract",
     })
 
     _FORBIDDEN_EXPRESSIONS = (
@@ -115,6 +120,7 @@ class SQLValidator:
         self,
         sql: str,
         allowed_tables: Optional[Collection[str]] = None,
+        allowed_schemas: Collection[str] = ("public",),
     ) -> SQLValidationResult:
         """Return a structured result and normalized SQL only when all checks pass."""
         if sql is None or (isinstance(sql, str) and not sql.strip()):
@@ -169,7 +175,11 @@ class SQLValidator:
                 statement_count=statement_count,
             )
 
-        table_error, referenced_tables = self._validate_tables(root, allowed_tables)
+        table_error, referenced_tables = self._validate_tables(
+            root,
+            allowed_tables,
+            allowed_schemas,
+        )
         if table_error is not None:
             return self._reject(
                 SQLValidationCode.FORBIDDEN_TABLE,
@@ -286,12 +296,16 @@ class SQLValidator:
         self,
         root: exp.Expr,
         allowed_tables: Optional[Collection[str]],
+        allowed_schemas: Collection[str],
     ) -> tuple[Optional[str], Tuple[str, ...]]:
         allowed = (
             {self._normalize_identifier(name) for name in allowed_tables}
             if allowed_tables is not None
             else None
         )
+        schema_allowlist = {
+            self._normalize_identifier(name) for name in allowed_schemas
+        }
         referenced = set()
 
         for table in self._database_tables(root):
@@ -302,14 +316,19 @@ class SQLValidator:
 
             schema = self._identifier_value(table.args.get("db"))
             catalog = self._identifier_value(table.args.get("catalog"))
-            if catalog or (schema and schema != "public"):
+            if (
+                catalog
+                or self._normalize_identifier(schema) in self._FORBIDDEN_SCHEMAS
+                or (schema and self._normalize_identifier(schema) not in schema_allowlist)
+                or (not schema and "public" not in schema_allowlist)
+            ):
                 return (
-                    "Only unqualified tables or tables in the public schema are permitted.",
+                    "The query references a schema that is not authorized.",
                     tuple(sorted(referenced)),
                 )
             if allowed is not None and self._normalize_identifier(table_name) not in allowed:
                 return (
-                    f"Table '{table_name}' is not present in the allowed public schema.",
+                    f"Table '{table_name}' is not in the authorized table list.",
                     tuple(sorted(referenced)),
                 )
 
@@ -336,6 +355,8 @@ class SQLValidator:
 
     def _validate_functions(self, root: exp.Expr) -> Optional[str]:
         for function in root.find_all(exp.Func):
+            if isinstance(function, (exp.And, exp.Or, exp.Not)):
+                continue
             if isinstance(function.parent, exp.Dot) and function.parent.expression is function:
                 return "Schema-qualified SQL functions are not permitted."
 

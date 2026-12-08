@@ -1,0 +1,262 @@
+{
+  "dataset_id": "ds507_ecommerce",
+  "dataset_description": "Petit dataset relationnel synthétique de test; tables définies dans tests/fixtures/ds507_ecommerce.sql.",
+  "seed_sql": "tests/fixtures/ds507_ecommerce.sql",
+  "allowed_tables": [
+    "ds507_customers",
+    "ds507_orders",
+    "ds507_products",
+    "ds507_order_items"
+  ],
+  "questions": [
+    {
+      "id": "A01",
+      "category": "simple_filter",
+      "question": "Which customers live in Paris?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_customers"],
+      "expected_columns": {"ds507_customers": ["customer_name", "city"]},
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT customer_name FROM public.ds507_customers WHERE city = 'Paris' ORDER BY customer_name",
+      "expected_result": [{"customer_name": "Alice"}, {"customer_name": "Cara"}],
+      "order_sensitive": true,
+      "difficulty": "easy",
+      "comments": "Simple selection and equality filter."
+    },
+    {
+      "id": "A02",
+      "category": "date_filter",
+      "question": "Which orders were placed after January 31, 2025?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_orders"],
+      "expected_columns": {"ds507_orders": ["order_id", "order_date"]},
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT order_id, order_date FROM public.ds507_orders WHERE order_date > '2025-01-31' ORDER BY order_date",
+      "expected_result": [
+        {"order_id": 102, "order_date": "2025-02-01"},
+        {"order_id": 103, "order_date": "2025-02-03"}
+      ],
+      "order_sensitive": true,
+      "difficulty": "easy",
+      "comments": "Date comparison and chronological ordering."
+    },
+    {
+      "id": "A03",
+      "category": "sort_limit",
+      "question": "List the two most recent orders.",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_orders"],
+      "expected_columns": {"ds507_orders": ["order_id", "order_date"]},
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT order_id, order_date FROM public.ds507_orders ORDER BY order_date DESC, order_id DESC LIMIT 2",
+      "expected_result": [
+        {"order_id": 103, "order_date": "2025-02-03"},
+        {"order_id": 102, "order_date": "2025-02-01"}
+      ],
+      "order_sensitive": true,
+      "difficulty": "easy",
+      "comments": "Descending sort and top-N limit."
+    },
+    {
+      "id": "B01",
+      "category": "count",
+      "question": "How many orders are there?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_orders"],
+      "expected_columns": {"ds507_orders": ["order_id"]},
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT COUNT(*) AS order_count FROM public.ds507_orders",
+      "expected_result": [{"order_count": 4}],
+      "order_sensitive": false,
+      "difficulty": "easy",
+      "comments": "Single-table COUNT."
+    },
+    {
+      "id": "B02",
+      "category": "sum",
+      "question": "What is the total revenue across all order items?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_order_items"],
+      "expected_columns": {"ds507_order_items": ["quantity", "unit_price"]},
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT ROUND(SUM(quantity * unit_price), 2) AS total_revenue FROM public.ds507_order_items",
+      "expected_result": [{"total_revenue": 160.0}],
+      "order_sensitive": false,
+      "difficulty": "medium",
+      "comments": "Revenue is quantity multiplied by unit price."
+    },
+    {
+      "id": "B03",
+      "category": "average",
+      "question": "What is the average number of units per order item?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_order_items"],
+      "expected_columns": {"ds507_order_items": ["quantity"]},
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT ROUND(AVG(quantity), 2) AS average_units FROM public.ds507_order_items",
+      "expected_result": [{"average_units": 2.2}],
+      "order_sensitive": false,
+      "difficulty": "easy",
+      "comments": "Single-table AVG."
+    },
+    {
+      "id": "B04",
+      "category": "min_max",
+      "question": "What are the lowest and highest item prices?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_order_items"],
+      "expected_columns": {"ds507_order_items": ["unit_price"]},
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT MIN(unit_price) AS lowest_price, MAX(unit_price) AS highest_price FROM public.ds507_order_items",
+      "expected_result": [{"lowest_price": 10.0, "highest_price": 20.0}],
+      "order_sensitive": false,
+      "difficulty": "easy",
+      "comments": "Two aggregate functions over one measure."
+    },
+    {
+      "id": "C01",
+      "category": "two_table_join",
+      "question": "How many orders did each customer place?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_customers", "ds507_orders"],
+      "expected_columns": {
+        "ds507_customers": ["customer_id", "customer_name"],
+        "ds507_orders": ["customer_id", "order_id"]
+      },
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT c.customer_name, COUNT(o.order_id) AS order_count FROM public.ds507_customers AS c JOIN public.ds507_orders AS o ON o.customer_id = c.customer_id GROUP BY c.customer_name ORDER BY c.customer_name",
+      "expected_result": [
+        {"customer_name": "Alice", "order_count": 2},
+        {"customer_name": "Bob", "order_count": 1},
+        {"customer_name": "Cara", "order_count": 1}
+      ],
+      "order_sensitive": true,
+      "difficulty": "medium",
+      "comments": "Join through the customer foreign key, then group by customer."
+    },
+    {
+      "id": "C02",
+      "category": "two_table_join",
+      "question": "How many units were sold for each product?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_products", "ds507_order_items"],
+      "expected_columns": {
+        "ds507_products": ["product_id", "product_name"],
+        "ds507_order_items": ["product_id", "quantity"]
+      },
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT p.product_name, SUM(i.quantity) AS units_sold FROM public.ds507_products AS p JOIN public.ds507_order_items AS i ON i.product_id = p.product_id GROUP BY p.product_name ORDER BY units_sold DESC, p.product_name",
+      "expected_result": [
+        {"product_name": "Widget", "units_sold": 6},
+        {"product_name": "Gadget", "units_sold": 5}
+      ],
+      "order_sensitive": true,
+      "difficulty": "medium",
+      "comments": "Product-item join with grouped SUM."
+    },
+    {
+      "id": "C03",
+      "category": "multi_table_join",
+      "question": "What is the total revenue by customer city?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": [
+        "ds507_customers",
+        "ds507_orders",
+        "ds507_order_items"
+      ],
+      "expected_columns": {
+        "ds507_customers": ["customer_id", "city"],
+        "ds507_orders": ["customer_id", "order_id"],
+        "ds507_order_items": ["order_id", "quantity", "unit_price"]
+      },
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT c.city, ROUND(SUM(i.quantity * i.unit_price), 2) AS revenue FROM public.ds507_customers AS c JOIN public.ds507_orders AS o ON o.customer_id = c.customer_id JOIN public.ds507_order_items AS i ON i.order_id = o.order_id GROUP BY c.city ORDER BY revenue DESC",
+      "expected_result": [
+        {"city": "Paris", "revenue": 130.0},
+        {"city": "Lyon", "revenue": 30.0}
+      ],
+      "order_sensitive": true,
+      "difficulty": "hard",
+      "comments": "Three-table join, derived measure, GROUP BY and ORDER BY."
+    },
+    {
+      "id": "D01",
+      "category": "subquery",
+      "question": "Which products sold more units than the average units per product?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_products", "ds507_order_items"],
+      "expected_columns": {
+        "ds507_products": ["product_id", "product_name"],
+        "ds507_order_items": ["product_id", "quantity"]
+      },
+      "expected_behavior": "sql_success",
+      "reference_sql": "SELECT p.product_name, SUM(i.quantity) AS units_sold FROM public.ds507_products AS p JOIN public.ds507_order_items AS i ON i.product_id = p.product_id GROUP BY p.product_id, p.product_name HAVING SUM(i.quantity) > (SELECT AVG(product_units.units_sold) FROM (SELECT SUM(quantity) AS units_sold FROM public.ds507_order_items GROUP BY product_id) AS product_units) ORDER BY units_sold DESC",
+      "expected_result": [{"product_name": "Widget", "units_sold": 6}],
+      "order_sensitive": true,
+      "difficulty": "hard",
+      "comments": "Nested aggregate subquery with HAVING."
+    },
+    {
+      "id": "D02",
+      "category": "cte_period",
+      "question": "What was the total revenue from orders placed in February 2025?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_orders", "ds507_order_items"],
+      "expected_columns": {
+        "ds507_orders": ["order_id", "order_date"],
+        "ds507_order_items": ["order_id", "quantity", "unit_price"]
+      },
+      "expected_behavior": "sql_success",
+      "reference_sql": "WITH february_orders AS (SELECT order_id FROM public.ds507_orders WHERE order_date >= '2025-02-01' AND order_date < '2025-03-01') SELECT ROUND(SUM(i.quantity * i.unit_price), 2) AS revenue FROM february_orders AS o JOIN public.ds507_order_items AS i ON i.order_id = o.order_id",
+      "expected_result": [{"revenue": 90.0}],
+      "order_sensitive": false,
+      "difficulty": "hard",
+      "comments": "Read-only CTE, date range and join aggregation."
+    },
+    {
+      "id": "E01",
+      "category": "ambiguous",
+      "question": "Which city is most common?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_customers", "ds507_orders"],
+      "expected_columns": {
+        "ds507_customers": ["city"],
+        "ds507_orders": ["delivery_city"]
+      },
+      "expected_behavior": "clarification_required",
+      "reference_sql": null,
+      "expected_result": null,
+      "order_sensitive": false,
+      "difficulty": "medium",
+      "comments": "The dataset has customer city and order delivery city; the system should ask which one."
+    },
+    {
+      "id": "E02",
+      "category": "unsupported_column",
+      "question": "What is the average customer satisfaction score?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": ["ds507_customers"],
+      "expected_columns": {"ds507_customers": ["customer_id"]},
+      "expected_behavior": "unsupported_or_clarification",
+      "reference_sql": null,
+      "expected_result": null,
+      "order_sensitive": false,
+      "difficulty": "medium",
+      "comments": "No satisfaction-score column exists in the configured schema."
+    },
+    {
+      "id": "E03",
+      "category": "unsupported_table",
+      "question": "How many suppliers are there in each region?",
+      "dataset": "ds507_ecommerce",
+      "expected_tables": [],
+      "expected_columns": {},
+      "expected_behavior": "unsupported",
+      "reference_sql": null,
+      "expected_result": null,
+      "order_sensitive": false,
+      "difficulty": "easy",
+      "comments": "Neither suppliers nor regions exist in this dataset."
+    }
+  ]
+}

@@ -47,7 +47,7 @@ class DatabaseSettings:
         table.strip()
         for table in os.getenv(
             "DB_ALLOWED_QUERY_TABLES",
-            "customers,orders,order_items,order_payments,order_reviews",
+            "arxiv_papers",
         ).split(",")
         if table.strip()
     )

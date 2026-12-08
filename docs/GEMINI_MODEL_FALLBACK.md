@@ -56,9 +56,13 @@ preserving the prompt and required output format.
 
 ## Retry and fallback policy
 
-- HTTP 500, 502, 503, 504 and timeouts are retried at most
-  `GEMINI_MAX_RETRIES_PER_MODEL` times per model, then the next configured
-  candidate is tried.
+- HTTP 500, 502, 503, 504, timeouts, and recognized transport connection
+  failures are retried at most `GEMINI_MAX_RETRIES_PER_MODEL` times per model,
+  then the next configured candidate is tried. Connection errors are returned
+  as `GEMINI_CONNECTION_ERROR`; this includes the configured SDK transport's
+  connect, read/write interruption, remote protocol, and DNS failures. Read
+  timeouts are classified as `GEMINI_TIMEOUT`. Raw transport exception details
+  are not exposed.
 - A short RPM/TPM 429 is retried only when Google provides a retry delay within
   `GEMINI_MAX_RETRY_DELAY_SECONDS`. Daily quota errors are not retried on the
   same model. Clearly project-scoped quota exhaustion stops the chain; a
@@ -70,6 +74,10 @@ preserving the prompt and required output format.
 - Empty or invalid JSON responses can move to the next candidate. Each JSON
   response must be an object; service-specific fields are still validated by
   the existing NL2SQL and question-orchestration code.
+- Authentication failures, arbitrary request exceptions, and non-transient
+  transport configuration errors (for example, an unsupported protocol) stop
+  the chain instead of being retried as connection failures. Unknown exception
+  types also stop the chain rather than being assumed recoverable.
 - The SDK itself is configured for one HTTP attempt. This prevents its default
   internal retries from multiplying the explicitly bounded fallback attempts.
 

@@ -4,11 +4,13 @@ Validates read-only status, enforces timeouts, rejects multi-statement payloads,
 and executes queries safely against the database.
 """
 
+from __future__ import annotations
+
 import time
 import logging
 import sys
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any, Collection
+from typing import Optional, List, Dict, Any, Collection, TYPE_CHECKING
 import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.exc import (
@@ -25,6 +27,9 @@ from backend.security.sql_validator import (
     SQLValidationResult,
     SQLValidator,
 )
+
+if TYPE_CHECKING:
+    from backend.services.dataset_context import DatasetContext
 
 logger = logging.getLogger(__name__)
 
@@ -82,19 +87,48 @@ class QueryExecutor:
             max_limit=min(self.settings.db.max_sql_limit, self.max_rows),
         )
 
-    def validate_query(self, sql: str) -> SQLValidationResult:
+    def validate_query(
+        self,
+        sql: str,
+        dataset_context: Optional[DatasetContext] = None,
+    ) -> SQLValidationResult:
         """Validate SQL and return its safe, normalized representation."""
-        if self.allowed_tables is not None:
+        from backend.services.dataset_context import DatasetContext
+
+        active_context = (
+            dataset_context
+            if dataset_context is not None
+            else DatasetContext.from_settings(self.settings)
+        )
+        if (
+            not isinstance(active_context, DatasetContext)
+            or not active_context.matches_settings(self.settings)
+        ):
             return self._log_validation_result(
-                self.sql_validator.validate(
-                    sql,
-                    allowed_tables=set(self.allowed_tables).intersection(
-                        self.settings.db.allowed_query_tables
-                    ),
+                self.sql_validator._reject(
+                    SQLValidationCode.DATASET_CONTEXT_MISMATCH,
+                    "The dataset context does not match server configuration.",
                 )
             )
 
-        probe = self.sql_validator.validate(sql, allowed_tables=())
+        configured_tables = set(active_context.allowed_tables).intersection(
+            self.settings.db.allowed_query_tables
+        )
+        if self.allowed_tables is not None:
+            configured_tables.intersection_update(self.allowed_tables)
+            return self._log_validation_result(
+                self.sql_validator.validate(
+                    sql,
+                    allowed_tables=configured_tables,
+                    allowed_schemas=active_context.allowed_schemas,
+                )
+            )
+
+        probe = self.sql_validator.validate(
+            sql,
+            allowed_tables=(),
+            allowed_schemas=active_context.allowed_schemas,
+        )
         if probe.valid or not probe.referenced_tables:
             return self._log_validation_result(probe)
         if probe.error_code is not SQLValidationCode.FORBIDDEN_TABLE:
@@ -111,9 +145,12 @@ class QueryExecutor:
                 referenced_tables=probe.referenced_tables,
             )
 
-        configured_tables = set(self.settings.db.allowed_query_tables)
         allowed_tables = configured_tables.intersection(database_tables)
-        result = self.sql_validator.validate(sql, allowed_tables=allowed_tables)
+        result = self.sql_validator.validate(
+            sql,
+            allowed_tables=allowed_tables,
+            allowed_schemas=active_context.allowed_schemas,
+        )
         return self._log_validation_result(result)
 
     @staticmethod
@@ -138,7 +175,12 @@ class QueryExecutor:
         result = self.validate_query(sql)
         return result.valid, result.error_message
 
-    def execute(self, sql: str, params: Optional[Dict[str, Any]] = None) -> QueryResult:
+    def execute(
+        self,
+        sql: str,
+        params: Optional[Dict[str, Any]] = None,
+        dataset_context: Optional[DatasetContext] = None,
+    ) -> QueryResult:
         """
         Executes a validated read-only SQL query inside a read-only transaction.
         Enforces execution timeouts and limits maximum returned rows.
@@ -146,7 +188,11 @@ class QueryExecutor:
         start_time = time.perf_counter()
 
         # 1. Validation check
-        validation = self.validate_query(sql)
+        validation = (
+            self.validate_query(sql, dataset_context=dataset_context)
+            if dataset_context is not None
+            else self.validate_query(sql)
+        )
         if not validation.valid or validation.sql is None:
             return QueryResult(
                 sql=sql.strip() if isinstance(sql, str) else "",
@@ -160,6 +206,7 @@ class QueryExecutor:
         # 2. Execution with timeout and read-only transaction
         try:
             with self.engine.connect() as conn:
+                result_cursor = None
                 try:
                     conn.begin()
                     conn.execute(text("SET TRANSACTION READ ONLY;"))
@@ -167,9 +214,9 @@ class QueryExecutor:
                     conn.execute(text("SET LOCAL search_path = pg_catalog;"))
 
                     query_conn = conn.execution_options(stream_results=True)
-                    cursor = query_conn.execute(text(validated_sql), params or {})
-                    columns = list(cursor.keys())
-                    raw_rows = cursor.fetchmany(self.max_rows)
+                    result_cursor = query_conn.execute(text(validated_sql), params or {})
+                    columns = list(result_cursor.keys())
+                    raw_rows = result_cursor.fetchmany(self.max_rows)
                     df = pd.DataFrame(raw_rows, columns=columns)
                     duration = round(time.perf_counter() - start_time, 6)
 
@@ -182,7 +229,36 @@ class QueryExecutor:
                         execution_time_seconds=duration
                     )
                 finally:
-                    self._rollback_active_transaction(conn)
+                    active_error = sys.exc_info()[1]
+                    cleanup_error: Optional[SQLAlchemyError] = None
+                    if result_cursor is not None:
+                        try:
+                            result_cursor.close()
+                        except SQLAlchemyError as close_error:
+                            cleanup_error = close_error
+                            try:
+                                conn.invalidate()
+                            except SQLAlchemyError as invalidate_error:
+                                logger.error(
+                                    "Could not invalidate a connection after result cleanup failure (%s)",
+                                    type(invalidate_error).__name__,
+                                )
+
+                    try:
+                        self._rollback_active_transaction(conn)
+                    except SQLAlchemyError as rollback_error:
+                        if cleanup_error is None:
+                            cleanup_error = rollback_error
+
+                    if cleanup_error is not None:
+                        if active_error is None:
+                            raise cleanup_error
+                        logger.error(
+                            "SQL resource cleanup failed while handling another error "
+                            "(original=%s, cleanup=%s)",
+                            type(active_error).__name__,
+                            type(cleanup_error).__name__,
+                        )
 
         except SQLAlchemyError as error:
             duration = round(time.perf_counter() - start_time, 6)

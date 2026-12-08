@@ -262,11 +262,47 @@ def _valid_response(text: str, response_mime_type: Optional[str]) -> bool:
 def _is_timeout_exception(error: Exception) -> bool:
     if isinstance(error, TimeoutError):
         return True
-    return any(
+    existing_timeout_modules = ("httpx", "httpx2", "httpcore", "requests")
+    if any(
         "timeout" in parent.__name__.lower()
-        and parent.__module__.startswith(
-            ("httpx", "httpx2", "httpcore", "requests")
-        )
+        and parent.__module__.startswith(existing_timeout_modules)
+        for parent in type(error).__mro__
+    ):
+        return True
+    error_type = type(error)
+    return (
+        "timeout" in error_type.__name__.lower()
+        and error_type.__module__.startswith("urllib3")
+    )
+
+
+def _is_connection_exception(error: Exception) -> bool:
+    if isinstance(error, ConnectionError):
+        return True
+    transport_modules = (
+        "httpx",
+        "httpx2",
+        "httpcore",
+        "requests",
+        "urllib3",
+        "socket",
+    )
+    connection_exception_names = {
+        "connecterror",
+        "connectionerror",
+        "networkerror",
+        "nameresolutionerror",
+        "newconnectionerror",
+        "protocolerror",
+        "readerror",
+        "remoteprotocolerror",
+        "writeerror",
+        "chunkedencodingerror",
+        "gaierror",
+    }
+    return any(
+        parent.__module__.startswith(transport_modules)
+        and parent.__name__.lower() in connection_exception_names
         for parent in type(error).__mro__
     )
 
@@ -302,12 +338,15 @@ def gemini_error_message(
             "modèle ne garantit pas de capacité supplémentaire; vérifiez les quotas."
         ),
         "GEMINI_PROVIDER_UNAVAILABLE": (
-            f"Gemini est indisponible côté fournisseur ({status_text}). "
-            "Les modèles configurés ont été essayés; réessayez plus tard."
+            f"Gemini est temporairement indisponible côté fournisseur ({status_text}). "
+            "Réessayez plus tard."
         ),
         "GEMINI_TIMEOUT": (
-            "Le délai d'attente de Gemini est dépassé. Les modèles configurés "
-            "n'ont pas répondu à temps."
+            "Gemini n'a pas répondu dans le délai imparti. Réessayez plus tard."
+        ),
+        "GEMINI_CONNECTION_ERROR": (
+            "La connexion au service Gemini a échoué. Vérifiez l'accès réseau "
+            "et réessayez plus tard."
         ),
         "GEMINI_INVALID_RESPONSE": (
             "Les modèles Gemini configurés n'ont pas fourni de réponse au format attendu."
@@ -670,7 +709,11 @@ class GeminiLLMService:
                         continue
                     break
                 except Exception as error:
-                    if not _is_timeout_exception(error):
+                    if _is_timeout_exception(error):
+                        error_code = "GEMINI_TIMEOUT"
+                    elif _is_connection_exception(error):
+                        error_code = "GEMINI_CONNECTION_ERROR"
+                    else:
                         logger.warning(
                             "Gemini request failed: category=GEMINI_REQUEST_ERROR "
                             "exception=%s model=%s attempt=%s",
@@ -687,31 +730,35 @@ class GeminiLLMService:
                         )
 
                     last_failure = _ProviderFailure(
-                        "GEMINI_TIMEOUT",
+                        error_code,
                         None,
                         eligible_for_fallback=True,
                         stop_all=False,
                     )
                     logger.warning(
-                        "Gemini request timed out: model=%s attempt=%s",
+                        "Gemini request failed: category=%s exception=%s "
+                        "model=%s attempt=%s",
+                        error_code,
+                        type(error).__name__,
                         model,
                         attempt_count,
                     )
                     self._record_failure(model)
                     if retry_index < self.max_retries_per_model:
-                        delay = min(
-                            0.5 * (2**retry_index),
-                            self.max_retry_delay_seconds,
+                        delay = self._retry_delay(
+                            last_failure,
+                            retry_index,
                         )
-                        logger.info(
-                            "Gemini retry scheduled: model=%s delay_seconds=%.2f "
-                            "category=%s",
-                            model,
-                            delay,
-                            last_failure.error_code,
-                        )
-                        time.sleep(delay)
-                        continue
+                        if delay is not None:
+                            logger.info(
+                                "Gemini retry scheduled: model=%s delay_seconds=%.2f "
+                                "category=%s",
+                                model,
+                                delay,
+                                last_failure.error_code,
+                            )
+                            time.sleep(delay)
+                            continue
                     break
 
         if last_failure is None:
