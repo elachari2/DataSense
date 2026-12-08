@@ -40,7 +40,8 @@ DataSense/
 │   ├── SQL_SECURITY.md                # Politique de validation et d'exécution SQL
 │   ├── PIPELINE_ERRORS.md              # Routage des erreurs et réponses utilisateur
 │   ├── GEMINI_MODEL_FALLBACK.md        # Tentatives et modèles de repli Gemini
-│   └── RECHERCHE_SEMANTIQUE.md         # Routage, schéma et préparation des embeddings
+│   ├── RECHERCHE_SEMANTIQUE.md         # Routage, schéma et préparation des embeddings
+│   └── DATA_ENGINEERING.md             # Ingestion, profilage et stockage des datasets utilisateurs
 ├── scripts/
 │   ├── evaluate_baseline_a.py          # Script d'évaluation automatisé (taux de succès, exactitude, temps)
 │   ├── 01_exploration_dataset.py       # Profilage JSONL en flux
