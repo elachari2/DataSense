@@ -1,4 +1,8 @@
 streamlit
+fastapi
+uvicorn[standard]
+python-multipart
+httpx
 pandas
 sqlalchemy
 psycopg2-binary

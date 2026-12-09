@@ -89,6 +89,7 @@ class QuestionOrchestrator:
         nl2sql_service: Optional[NL2SQLService] = None,
         semantic_search_service: Optional[SemanticSearchService] = None,
         settings: Optional[Settings] = None,
+        dataset_context: Optional[DatasetContext] = None,
     ):
         self.llm = llm_service or get_llm_service()
         self.nl2sql = nl2sql_service or get_nl2sql_service()
@@ -101,6 +102,7 @@ class QuestionOrchestrator:
         self.semantic_search = (
             semantic_search_service or get_semantic_search_service()
         )
+        self.dataset_context = dataset_context
 
     def process_question(
         self,
@@ -117,7 +119,9 @@ class QuestionOrchestrator:
                 error_code="EMPTY_QUESTION",
             )
 
-        dataset_context = DatasetContext.from_settings(self.settings)
+        dataset_context = (
+            self.dataset_context or DatasetContext.from_settings(self.settings)
+        )
         if not dataset_context.database_name or not dataset_context.allowed_tables:
             return self._error_response(
                 question,
@@ -558,14 +562,23 @@ class QuestionOrchestrator:
                 ) from error
             if not math.isfinite(similarity_value):
                 raise ValueError("The semantic service returned an invalid similarity score.")
-            papers.append(
-                {
-                    "arxiv_id": arxiv_id,
-                    "title": title,
-                    "abstract": abstract,
-                    "similarity": similarity_value,
-                }
-            )
+            paper_payload: dict[str, Any] = {
+                "arxiv_id": arxiv_id,
+                "title": title,
+                "abstract": abstract,
+                "similarity": similarity_value,
+            }
+            for extra_key in (
+                "authors",
+                "categories",
+                "update_date",
+                "doi",
+                "arxiv_url",
+                "doi_url",
+            ):
+                if extra_key in row and row[extra_key] is not None:
+                    paper_payload[extra_key] = row[extra_key]
+            papers.append(paper_payload)
         return papers
 
     @staticmethod

@@ -242,6 +242,12 @@ class NL2SQLService:
         if linking_result.detected_operations:
             operations_text = f"\nDETECTED OPERATIONS: {', '.join(linking_result.detected_operations)}"
 
+        allowed_schemas = getattr(active_context, "allowed_schemas", ("public",))
+        schema_qualification_hint = (
+            f"\nAlways qualify tables with their schema name (for example: {allowed_schemas[0]}.<table_name>)."
+            if allowed_schemas and allowed_schemas != ("public",)
+            else ""
+        )
         allowed_functions = ", ".join(sorted(SQLValidator.ALLOWED_FUNCTIONS))
         user_prompt = f"""USER QUESTION:
 "{question}"
@@ -249,8 +255,9 @@ class NL2SQLService:
 ACTIVE DATASET CONTEXT:
 Database: {active_context.database_name}
 Dataset mode: {active_context.mode}
+Allowed schemas: {", ".join(allowed_schemas)}
 Configured queryable tables: {", ".join(active_context.allowed_tables)}
-Tables available for this question: {", ".join(linking_result.relevant_tables)}
+Tables available for this question: {", ".join(linking_result.relevant_tables)}{schema_qualification_hint}
 
 DATABASE SCHEMA CONTEXT (exclusive source of SQL identifiers and relationships):
 {linking_result.context_schema_ddl}

@@ -143,7 +143,11 @@ class TableMetadata:
     foreign_keys: List[ForeignKeyMetadata] = field(default_factory=list)
     description: Optional[str] = None
 
-    def to_ddl_summary(self, visible_tables: Optional[set[str]] = None) -> str:
+    def to_ddl_summary(
+        self,
+        visible_tables: Optional[set[str]] = None,
+        schema_name: Optional[str] = None,
+    ) -> str:
         cols = []
         for col_name, col in self.columns.items():
             attributes = []
@@ -164,7 +168,12 @@ class TableMetadata:
         
         description = _single_line(self.description)
         table_comment = f" -- DESCRIPTION: {description}" if description else ""
-        text = f"TABLE {self.name}{table_comment}:\n" + "\n".join(cols)
+        qualified_name = (
+            f"{schema_name}.{self.name}"
+            if schema_name and schema_name != "public"
+            else self.name
+        )
+        text = f"TABLE {qualified_name}{table_comment}:\n" + "\n".join(cols)
         if fks:
             text += "\n" + "\n".join(fks)
         return text
@@ -178,13 +187,18 @@ class DatabaseSchema:
     def get_full_schema_summary(self) -> str:
         return "\n\n".join(t.to_ddl_summary() for t in self.tables.values())
 
-    def get_focused_schema_summary(self, table_names: List[str]) -> str:
+    def get_focused_schema_summary(
+        self,
+        table_names: List[str],
+        schema_name: Optional[str] = None,
+    ) -> str:
         selected = [self.tables[t] for t in table_names if t in self.tables]
         if not selected:
             return ""
         visible_tables = {table.name for table in selected}
         return "\n\n".join(
-            table.to_ddl_summary(visible_tables) for table in selected
+            table.to_ddl_summary(visible_tables, schema_name=schema_name)
+            for table in selected
         )
 
 
@@ -206,21 +220,28 @@ class SchemaInspector:
     def __init__(self, engine=None):
         self.engine = engine or get_engine()
         self._cached_schema: Optional[DatabaseSchema] = None
+        self._cached_schemas: Dict[str, DatabaseSchema] = {}
 
-    def introspect(self, force_refresh: bool = False) -> DatabaseSchema:
+    def introspect(
+        self,
+        force_refresh: bool = False,
+        schema: str = "public",
+    ) -> DatabaseSchema:
         """Dynamically inspects PostgreSQL to extract tables, columns, PKs, and FKs."""
-        if self._cached_schema is not None and not force_refresh:
+        if schema == "public" and self._cached_schema is not None and not force_refresh:
             return self._cached_schema
+        if schema != "public" and schema in self._cached_schemas and not force_refresh:
+            return self._cached_schemas[schema]
 
         inspector = inspect(self.engine)
-        table_names = inspector.get_table_names(schema="public")
+        table_names = inspector.get_table_names(schema=schema)
         
-        schema = DatabaseSchema()
+        db_schema = DatabaseSchema()
 
         for table_name in table_names:
             table_comment = inspector.get_table_comment(
                 table_name,
-                schema="public",
+                schema=schema,
             )
             table_description = (
                 table_comment.get("text")
@@ -231,10 +252,14 @@ class SchemaInspector:
                 name=table_name,
                 description=_single_line(table_description),
             )
-            pks = inspector.get_pk_constraint(table_name).get("constrained_columns", [])
+            pk_kwargs = {"schema": schema} if schema != "public" else {}
+            pks = inspector.get_pk_constraint(table_name, **pk_kwargs).get(
+                "constrained_columns", []
+            )
             table_meta.primary_keys = pks
 
-            for col in inspector.get_columns(table_name):
+            col_kwargs = {"schema": schema} if schema != "public" else {}
+            for col in inspector.get_columns(table_name, **col_kwargs):
                 c_name = col["name"]
                 table_meta.columns[c_name] = ColumnMetadata(
                     name=c_name,
@@ -244,7 +269,8 @@ class SchemaInspector:
                     description=_single_line(col.get("comment"))
                 )
 
-            for fk in inspector.get_foreign_keys(table_name):
+            fk_kwargs = {"schema": schema} if schema != "public" else {}
+            for fk in inspector.get_foreign_keys(table_name, **fk_kwargs):
                 for constrained_col, referred_col in zip(
                     fk["constrained_columns"], fk["referred_columns"]
                 ):
@@ -255,12 +281,15 @@ class SchemaInspector:
                         referred_column=referred_col
                     )
                     table_meta.foreign_keys.append(fk_meta)
-                    schema.foreign_keys.append(fk_meta)
+                    db_schema.foreign_keys.append(fk_meta)
 
-            schema.tables[table_name] = table_meta
+            db_schema.tables[table_name] = table_meta
 
-        self._cached_schema = schema
-        return schema
+        if schema == "public":
+            self._cached_schema = db_schema
+        else:
+            self._cached_schemas[schema] = db_schema
+        return db_schema
 
 
 class SchemaLinker:
@@ -281,9 +310,34 @@ class SchemaLinker:
         ]
     }
 
+    OLIST_KEYWORD_MAPPINGS = {
+        "orders": [
+            "commande", "commandes", "order", "orders",
+            "achat", "achats", "livraison", "livraisons",
+        ],
+        "customers": [
+            "client", "clients", "customer", "customers",
+            "acheteur", "acheteurs",
+        ],
+        "order_items": [
+            "article", "articles", "produit", "produits",
+            "product", "products", "vendeur", "vendeurs",
+            "seller", "sellers",
+        ],
+        "order_payments": [
+            "paiement", "paiements", "payment", "payments",
+            "montant payé", "type de paiement",
+        ],
+        "order_reviews": [
+            "avis", "commentaire", "commentaires",
+            "review", "reviews", "évaluation", "évaluations",
+            "note", "notes",
+        ],
+    }
+
     OPERATION_PATTERNS = {
         "COUNT": [r"\bhow many\b", r"\bcombien\b", r"\bnombre\b", r"\bcount\b", r"\btotal number\b"],
-        "SUM": [r"\btotal\b", r"\bsum\b", r"\brevenue\b", r"\bchiffre d'affaires\b", r"\bmontant\b"],
+        "SUM": [r"\btotal\b", r"\bsum\b", r"\bsomme\b", r"\brevenue\b", r"\bchiffre d'affaires\b", r"\bmontant\b"],
         "AVG": [r"\baverage\b", r"\bmoyenne\b", r"\bmoyen\b", r"\bmean\b"],
         "MAX": [r"\bhighest\b", r"\bmax\b", r"\bmaximum\b", r"\bplus grand\b", r"\bplus cher\b"],
         "MIN": [r"\blowest\b", r"\bmin\b", r"\bminimum\b", r"\bmoins cher\b"],
@@ -314,7 +368,16 @@ class SchemaLinker:
                 "The dataset context does not match server settings."
             )
 
-        schema = self.inspector.introspect(force_refresh=True)
+        schema_name = (
+            active_context.allowed_schemas[0]
+            if getattr(active_context, "allowed_schemas", ("public",))
+            else "public"
+        )
+        schema = (
+            self.inspector.introspect(force_refresh=True)
+            if schema_name == "public"
+            else self.inspector.introspect(force_refresh=True, schema=schema_name)
+        )
         queryable_tables = set(active_context.allowed_tables)
         all_tables = [
             table_name
@@ -410,7 +473,7 @@ class SchemaLinker:
                 matched_columns[table_name] = column_hits
                 strong_column_matches[table_name] = strong_column_hits
 
-        # Keep arXiv aliases isolated from other configured datasets.
+        # Keep domain aliases isolated to their corresponding dataset modes.
         if active_context.mode == "arxiv":
             for table_name, keywords in self.KEYWORD_MAPPINGS.items():
                 if (
@@ -422,6 +485,34 @@ class SchemaLinker:
                     explicit_tables.add(table_name)
                     matched_columns[table_name] = set()
                     strong_column_matches[table_name] = set()
+        elif active_context.mode == "olist":
+            for table_name, keywords in self.OLIST_KEYWORD_MAPPINGS.items():
+                if (
+                    table_name in all_tables
+                    and table_name not in candidate_tables
+                    and any(identifier_is_mentioned(keyword) for keyword in keywords)
+                ):
+                    candidate_tables.append(table_name)
+                    explicit_tables.add(table_name)
+                    matched_columns[table_name] = set()
+                    strong_column_matches[table_name] = set()
+        elif (
+            active_context.mode == "user"
+            and schema_name == "user_datasets"
+            and len(all_tables) == 1
+            and not candidate_tables
+        ):
+            generic_dataset_terms = (
+                "dataset", "table", "ligne", "lignes", "row", "rows",
+                "colonne", "colonnes", "column", "columns", "fichier", "file",
+                "donnees", "data", "aperçu", "apercu", "echantillon", "sample",
+            )
+            if any(identifier_is_mentioned(term) for term in generic_dataset_terms):
+                only_table = all_tables[0]
+                candidate_tables.append(only_table)
+                explicit_tables.add(only_table)
+                matched_columns[only_table] = set()
+                strong_column_matches[only_table] = set()
 
         ambiguous_columns = [
             (column_name, owners)
@@ -479,6 +570,18 @@ class SchemaLinker:
         has_numeric_aggregate = "AVG" in detected_operations or (
             "SUM" in detected_operations and not row_count_question
         )
+        # Olist: resolve explicit payment-amount wording to payment_value.
+        if (
+            active_context.mode == "olist"
+            and has_numeric_aggregate
+            and "order_payments" in candidate_tables
+            and "payment_value" in schema.tables["order_payments"].columns
+            and re.search(r"\b(montant|valeur|amount|value)\b", normalized_q)
+        ):
+            matched_columns.setdefault("order_payments", set()).add(
+                "payment_value"
+            )
+
         aggregate_columns = {
             (table_name, column_name)
             for table_name in candidate_tables
@@ -668,7 +771,10 @@ class SchemaLinker:
         context_schema_ddl = (
             ""
             if ambiguities
-            else schema.get_focused_schema_summary(relevant_tables)
+            else schema.get_focused_schema_summary(
+                relevant_tables,
+                schema_name=schema_name if schema_name != "public" else None,
+            )
         )
         if len(context_schema_ddl) > MAX_SCHEMA_CONTEXT_CHARS:
             raise SchemaContextTooLarge(

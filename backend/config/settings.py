@@ -51,6 +51,14 @@ class DatabaseSettings:
         ).split(",")
         if table.strip()
     )
+    allowed_query_schemas: tuple[str, ...] = tuple(
+        schema.strip()
+        for schema in os.getenv(
+            "DB_ALLOWED_QUERY_SCHEMAS",
+            "public",
+        ).split(",")
+        if schema.strip()
+    )
 
     @property
     def url(self) -> str:

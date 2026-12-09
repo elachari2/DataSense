@@ -134,8 +134,17 @@ class QueryExecutor:
         if probe.error_code is not SQLValidationCode.FORBIDDEN_TABLE:
             return self._log_validation_result(probe)
 
+        schema_name = (
+            active_context.allowed_schemas[0]
+            if getattr(active_context, "allowed_schemas", ("public",))
+            else "public"
+        )
         try:
-            database_tables = self.schema_inspector.introspect().tables.keys()
+            database_tables = (
+                self.schema_inspector.introspect().tables.keys()
+                if schema_name == "public"
+                else self.schema_inspector.introspect(schema=schema_name).tables.keys()
+            )
         except SQLAlchemyError as error:
             logger.error("Could not load PostgreSQL schema for SQL validation: %s", type(error).__name__)
             return self.sql_validator._reject(

@@ -1,7 +1,11 @@
 
-"""PostgreSQL storage for user-uploaded datasets."""
+"""PostgreSQL storage, selection, and server-side exploration for user datasets."""
 
+import json
+import math
 from pathlib import Path
+import re
+from typing import Any
 from uuid import uuid4
 
 import pandas as pd
@@ -12,6 +16,38 @@ from src.db import get_engine
 
 SCHEMA_NAME = "user_datasets"
 METADATA_TABLE = "dataset_metadata"
+_DATASET_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _serialize_nested_cell(value: Any) -> Any:
+    """Convert nested dict/list/set values to JSON strings for PostgreSQL storage."""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, set):
+        return json.dumps(sorted(str(item) for item in value), ensure_ascii=False)
+    return value
+
+
+def _prepare_storage_dataframe(data: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy safe for SQL insertion without mutating the caller's DataFrame."""
+    prepared = data.copy()
+    for column in prepared.columns:
+        series = prepared[column]
+        if series.dtype == object and series.map(
+            lambda value: isinstance(value, (dict, list, set))
+        ).any():
+            prepared[column] = series.map(_serialize_nested_cell)
+    return prepared
+
+
+def _quote_ident(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _validated_dataset_id(dataset_id: str) -> str:
+    if not isinstance(dataset_id, str) or not _DATASET_ID_RE.fullmatch(dataset_id.strip()):
+        raise ValueError("Identifiant de dataset invalide.")
+    return dataset_id.strip()
 
 
 def _validate_dataset(data: pd.DataFrame, filename: str) -> None:
@@ -78,6 +114,7 @@ def store_dataset(data: pd.DataFrame, filename: str) -> dict:
 
     dataset_id = uuid4().hex
     table_name = f"dataset_{dataset_id}"
+    prepared_data = _prepare_storage_dataframe(data)
 
     engine = get_engine()
 
@@ -85,7 +122,7 @@ def store_dataset(data: pd.DataFrame, filename: str) -> dict:
         _ensure_storage(connection)
 
         # Store the dataset in its own PostgreSQL table.
-        data.to_sql(
+        prepared_data.to_sql(
             name=table_name,
             con=connection,
             schema=SCHEMA_NAME,
@@ -184,3 +221,330 @@ def list_datasets() -> list[dict]:
         ).mappings().all()
 
     return [dict(row) for row in results]
+
+
+def get_dataset(dataset_id: str) -> dict | None:
+    """Return metadata for a single imported dataset by ID."""
+    clean_id = _validated_dataset_id(dataset_id)
+    engine = get_engine()
+
+    if not inspect(engine).has_table(METADATA_TABLE, schema=SCHEMA_NAME):
+        return None
+
+    with engine.connect() as connection:
+        result = connection.execute(
+            text(f"""
+                SELECT *
+                FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                WHERE dataset_id = :dataset_id
+                LIMIT 1
+            """),
+            {"dataset_id": clean_id},
+        ).mappings().first()
+
+    return dict(result) if result else None
+
+
+def select_active_dataset(dataset_id: str) -> dict:
+    """Mark the specified imported dataset as active inside a transaction."""
+    clean_id = _validated_dataset_id(dataset_id)
+    engine = get_engine()
+
+    if not inspect(engine).has_table(METADATA_TABLE, schema=SCHEMA_NAME):
+        raise LookupError("Aucun dataset utilisateur importé.")
+
+    with engine.begin() as connection:
+        existing = connection.execute(
+            text(f"""
+                SELECT *
+                FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                WHERE dataset_id = :dataset_id
+                LIMIT 1
+            """),
+            {"dataset_id": clean_id},
+        ).mappings().first()
+        if existing is None:
+            raise LookupError(f"Dataset introuvable : {clean_id}")
+
+        connection.execute(
+            text(f"""
+                UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
+                SET is_active = FALSE
+                WHERE is_active = TRUE AND dataset_id <> :dataset_id
+            """),
+            {"dataset_id": clean_id},
+        )
+        updated = connection.execute(
+            text(f"""
+                UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
+                SET is_active = TRUE
+                WHERE dataset_id = :dataset_id
+                RETURNING *
+            """),
+            {"dataset_id": clean_id},
+        ).mappings().first()
+
+    return dict(updated)
+
+
+def _json_safe_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _is_numeric_pg_type(type_name: str) -> bool:
+    lowered = type_name.lower()
+    return any(
+        token in lowered
+        for token in (
+            "int",
+            "numeric",
+            "decimal",
+            "real",
+            "double",
+            "float",
+            "smallint",
+            "bigint",
+        )
+    )
+
+
+def _inspect_table_columns(engine, schema: str, table_name: str) -> list[dict[str, Any]]:
+    inspector = inspect(engine)
+    if not inspector.has_table(table_name, schema=schema):
+        raise LookupError(f"Table introuvable : {schema}.{table_name}")
+    return [
+        {
+            "name": col["name"],
+            "type": str(col["type"]),
+            "nullable": bool(col.get("nullable", True)),
+            "numeric": _is_numeric_pg_type(str(col["type"])),
+        }
+        for col in inspector.get_columns(table_name, schema=schema)
+    ]
+
+
+def explore_table(
+    *,
+    schema: str,
+    table_name: str,
+    page: int = 1,
+    page_size: int = 25,
+    search: str | None = None,
+    filter_column: str | None = None,
+    filter_value: str | None = None,
+    sort_by: str | None = None,
+    sort_dir: str = "asc",
+) -> dict[str, Any]:
+    """Return a server-side paginated slice of a validated PostgreSQL table."""
+    if page < 1:
+        raise ValueError("page doit être supérieur ou égal à 1.")
+    if page_size < 1 or page_size > 100:
+        raise ValueError("page_size doit être compris entre 1 et 100.")
+    normalized_sort_dir = sort_dir.lower().strip()
+    if normalized_sort_dir not in {"asc", "desc"}:
+        raise ValueError("sort_dir doit être 'asc' ou 'desc'.")
+
+    engine = get_engine()
+    columns_meta = _inspect_table_columns(engine, schema, table_name)
+    valid_columns = {col["name"] for col in columns_meta}
+
+    where_clauses: list[str] = []
+    params: dict[str, Any] = {
+        "limit": page_size,
+        "offset": (page - 1) * page_size,
+    }
+
+    if search and search.strip():
+        params["search"] = f"%{search.strip()}%"
+        search_parts = [
+            f"CAST({_quote_ident(col['name'])} AS TEXT) ILIKE :search"
+            for col in columns_meta
+        ]
+        if search_parts:
+            where_clauses.append("(" + " OR ".join(search_parts) + ")")
+
+    if filter_column and filter_column.strip():
+        col_name = filter_column.strip()
+        if col_name not in valid_columns:
+            raise ValueError(f"Colonne de filtre inconnue : {col_name}")
+        if filter_value is not None and filter_value.strip():
+            params["filter_value"] = f"%{filter_value.strip()}%"
+            where_clauses.append(
+                f"CAST({_quote_ident(col_name)} AS TEXT) ILIKE :filter_value"
+            )
+
+    where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    order_sql = ""
+    if sort_by and sort_by.strip():
+        sort_col = sort_by.strip()
+        if sort_col not in valid_columns:
+            raise ValueError(f"Colonne de tri inconnue : {sort_col}")
+        direction_sql = "DESC" if normalized_sort_dir == "desc" else "ASC"
+        order_sql = f" ORDER BY {_quote_ident(sort_col)} {direction_sql} NULLS LAST"
+
+    qualified_table = f"{_quote_ident(schema)}.{_quote_ident(table_name)}"
+
+    with engine.connect() as connection:
+        connection.begin()
+        try:
+            connection.execute(text("SET TRANSACTION READ ONLY"))
+            total_rows = int(
+                connection.execute(text(f"SELECT COUNT(*) FROM {qualified_table}")).scalar() or 0
+            )
+            filtered_rows = (
+                int(
+                    connection.execute(
+                        text(f"SELECT COUNT(*) FROM {qualified_table}{where_sql}"),
+                        params,
+                    ).scalar()
+                    or 0
+                )
+                if where_sql
+                else total_rows
+            )
+            raw_rows = connection.execute(
+                text(
+                    f"SELECT * FROM {qualified_table}{where_sql}{order_sql} "
+                    "LIMIT :limit OFFSET :offset"
+                ),
+                params,
+            ).mappings().all()
+        finally:
+            connection.rollback()
+
+    rows = [
+        {key: _json_safe_value(value) for key, value in dict(row).items()}
+        for row in raw_rows
+    ]
+    total_pages = max(1, math.ceil(filtered_rows / page_size))
+
+    return {
+        "schema": schema,
+        "table_name": table_name,
+        "total_rows": total_rows,
+        "filtered_rows": filtered_rows,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "columns": columns_meta,
+        "rows": rows,
+    }
+
+
+def get_table_stats(
+    *,
+    schema: str,
+    table_name: str,
+    top_values_limit: int = 8,
+) -> dict[str, Any]:
+    """Compute column-level descriptive statistics directly in PostgreSQL."""
+    engine = get_engine()
+    columns_meta = _inspect_table_columns(engine, schema, table_name)
+    qualified_table = f"{_quote_ident(schema)}.{_quote_ident(table_name)}"
+
+    column_stats: list[dict[str, Any]] = []
+    categorical_charts: list[dict[str, Any]] = []
+
+    with engine.connect() as connection:
+        connection.begin()
+        try:
+            connection.execute(text("SET TRANSACTION READ ONLY"))
+            total_rows = int(
+                connection.execute(text(f"SELECT COUNT(*) FROM {qualified_table}")).scalar() or 0
+            )
+
+            for col in columns_meta:
+                ident = _quote_ident(col["name"])
+                if col["numeric"]:
+                    agg = connection.execute(
+                        text(
+                            f"SELECT COUNT({ident}) AS non_null_count, "
+                            f"COUNT(DISTINCT {ident}) AS distinct_count, "
+                            f"MIN({ident}) AS min_val, "
+                            f"MAX({ident}) AS max_val, "
+                            f"AVG({ident}::DOUBLE PRECISION) AS avg_val "
+                            f"FROM {qualified_table}"
+                        )
+                    ).mappings().one()
+                    non_null = int(agg["non_null_count"] or 0)
+                    stat_entry = {
+                        "name": col["name"],
+                        "type": col["type"],
+                        "numeric": True,
+                        "non_null_count": non_null,
+                        "missing_count": max(0, total_rows - non_null),
+                        "distinct_count": int(agg["distinct_count"] or 0),
+                        "min": _json_safe_value(agg["min_val"]),
+                        "max": _json_safe_value(agg["max_val"]),
+                        "mean": round(float(agg["avg_val"]), 4)
+                        if agg["avg_val"] is not None
+                        else None,
+                    }
+                else:
+                    agg = connection.execute(
+                        text(
+                            f"SELECT COUNT({ident}) AS non_null_count, "
+                            f"COUNT(DISTINCT {ident}) AS distinct_count "
+                            f"FROM {qualified_table}"
+                        )
+                    ).mappings().one()
+                    non_null = int(agg["non_null_count"] or 0)
+                    distinct_count = int(agg["distinct_count"] or 0)
+                    stat_entry = {
+                        "name": col["name"],
+                        "type": col["type"],
+                        "numeric": False,
+                        "non_null_count": non_null,
+                        "missing_count": max(0, total_rows - non_null),
+                        "distinct_count": distinct_count,
+                        "min": None,
+                        "max": None,
+                        "mean": None,
+                    }
+
+                    if 1 <= distinct_count <= 25 and len(categorical_charts) < 3:
+                        top_rows = connection.execute(
+                            text(
+                                f"SELECT CAST({ident} AS TEXT) AS label, COUNT(*) AS count "
+                                f"FROM {qualified_table} "
+                                f"WHERE {ident} IS NOT NULL "
+                                f"GROUP BY {ident} "
+                                f"ORDER BY count DESC, label ASC "
+                                f"LIMIT :limit"
+                            ),
+                            {"limit": top_values_limit},
+                        ).mappings().all()
+                        if top_rows:
+                            categorical_charts.append(
+                                {
+                                    "column": col["name"],
+                                    "items": [
+                                        {"label": row["label"], "count": int(row["count"])}
+                                        for row in top_rows
+                                    ],
+                                }
+                            )
+
+                column_stats.append(stat_entry)
+        finally:
+            connection.rollback()
+
+    return {
+        "schema": schema,
+        "table_name": table_name,
+        "total_rows": total_rows,
+        "column_count": len(columns_meta),
+        "columns": column_stats,
+        "categorical_charts": categorical_charts,
+    }

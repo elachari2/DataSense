@@ -503,7 +503,15 @@ def test_schema_linking_discovers_tables_and_relationships_from_an_olist_schema(
     assert "TABLE orders:" in result.context_schema_ddl
     assert "TABLE customers:" in result.context_schema_ddl
     assert "[PK, NOT NULL]" in result.context_schema_ddl
-    mock_inspector.introspect.assert_called_once_with(force_refresh=True)
+    french_orders_result = linker.link(
+        "Combien de commandes ont été passées au total ?"
+    )
+    assert french_orders_result.relevant_tables == ["orders"]
+
+    french_customers_result = linker.link("Combien de clients ?")
+    assert french_customers_result.relevant_tables == ["customers"]
+
+    assert mock_inspector.introspect.call_count == 3
 
 
 def test_schema_linking_does_not_fall_back_to_disallowed_physical_tables():
@@ -542,3 +550,53 @@ def test_schema_linking_rejects_context_from_another_dataset():
         )
 
     mock_inspector.introspect.assert_not_called()
+
+
+def test_olist_payment_amount_resolves_to_payment_value():
+    schema = _schema_with_tables(
+        {
+            "order_payments": {
+                "order_id": ("integer", False),
+                "payment_sequential": ("integer", False),
+                "payment_type": ("text", False),
+                "payment_installments": ("integer", False),
+                "payment_value": ("numeric(12, 2)", False),
+            }
+        }
+    )
+    settings = _settings("olist", ("order_payments",))
+    mock_inspector = MagicMock()
+    mock_inspector.introspect.return_value = schema
+    linker = SchemaLinker(inspector=mock_inspector, settings=settings)
+
+    result = linker.link("Quel est le montant total des paiements ?")
+
+    assert result.relevant_tables == ["order_payments"]
+    assert "payment_value" in result.relevant_columns["order_payments"]
+    assert result.ambiguities == []
+
+
+def test_olist_vague_payment_aggregate_remains_ambiguous():
+    schema = _schema_with_tables(
+        {
+            "order_payments": {
+                "order_id": ("integer", False),
+                "payment_sequential": ("integer", False),
+                "payment_type": ("text", False),
+                "payment_installments": ("integer", False),
+                "payment_value": ("numeric(12, 2)", False),
+            }
+        }
+    )
+    settings = _settings("olist", ("order_payments",))
+    mock_inspector = MagicMock()
+    mock_inspector.introspect.return_value = schema
+    linker = SchemaLinker(inspector=mock_inspector, settings=settings)
+
+    result = linker.link("Quelle est la somme des paiements ?")
+
+    assert any(
+        "Plusieurs mesures numériques" in ambiguity
+        for ambiguity in result.ambiguities
+    )
+

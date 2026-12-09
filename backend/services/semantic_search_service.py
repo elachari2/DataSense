@@ -95,23 +95,52 @@ class SemanticSearchService:
 
         return SemanticSearchReadiness(True, has_embeddings, dimension)
 
-    def search(self, question: str, top_k: int = 5) -> list[dict[str, Any]]:
+    def embedding_count(self) -> int:
+        """Return the number of non-null vectors stored in public.papers_semantic."""
+        with self._get_engine().connect() as conn:
+            relation = conn.execute(
+                text("SELECT to_regclass('public.papers_semantic')")
+            ).scalar()
+            if relation is None:
+                return 0
+            count = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM public.papers_semantic "
+                    "WHERE embedding IS NOT NULL"
+                )
+            ).scalar()
+        return int(count or 0)
+
+    def search(
+        self,
+        question: str,
+        top_k: int = 5,
+        category: Optional[str] = None,
+        year: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
         """
         Search for the most relevant paper abstracts.
 
         Args:
-            question: User question, preferably in French.
+            question: User question in French or English.
             top_k: Maximum number of papers to return.
+            category: Optional arXiv category filter (e.g. 'cs.AI').
+            year: Optional update_date year filter.
 
         Returns:
             A list of dictionaries containing arxiv_id, title, abstract,
-            and similarity.
+            similarity, and available bibliographic metadata.
         """
         if not isinstance(question, str) or not question.strip():
             raise ValueError("La question ne peut pas être vide.")
 
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
             raise ValueError("top_k doit être un entier supérieur ou égal à 1.")
+
+        if year is not None and (isinstance(year, bool) or not isinstance(year, int) or year < 1991):
+            raise ValueError("year doit être une année valide (>= 1991).")
+
+        normalized_category = category.strip() if isinstance(category, str) and category.strip() else None
 
         model = self._get_model()
 
@@ -122,43 +151,79 @@ class SemanticSearchService:
 
         embedding = encoded.tolist() if hasattr(encoded, "tolist") else list(encoded)
 
-        sql = text("""
+        filters = ["semantic.embedding IS NOT NULL"]
+        params: dict[str, Any] = {
+            "embedding": embedding,
+            "top_k": top_k,
+        }
+        bind_params = [
+            bindparam("embedding", type_=Vector(EMBEDDING_DIMENSION)),
+            bindparam("top_k"),
+        ]
+
+        if normalized_category is not None:
+            filters.append(":category = ANY(string_to_array(paper.categories, ' '))")
+            params["category"] = normalized_category
+            bind_params.append(bindparam("category"))
+
+        if year is not None:
+            filters.append("EXTRACT(YEAR FROM paper.update_date) = :year")
+            params["year"] = year
+            bind_params.append(bindparam("year"))
+
+        where_sql = " AND ".join(filters)
+        sql = text(f"""
             SELECT
                 paper.id AS arxiv_id,
                 paper.title,
                 paper.abstract,
+                paper.authors,
+                paper.categories,
+                paper.update_date,
+                paper.doi,
                 1 - (semantic.embedding <=> :embedding) AS similarity
             FROM public.papers_semantic AS semantic
             JOIN public.arxiv_papers AS paper
                 ON paper.id = semantic.arxiv_id
-            WHERE semantic.embedding IS NOT NULL
+            WHERE {where_sql}
             ORDER BY semantic.embedding <=> :embedding
             LIMIT :top_k
-        """).bindparams(
-            bindparam("embedding", type_=Vector(EMBEDDING_DIMENSION)),
-            bindparam("top_k")
-        )
+        """).bindparams(*bind_params)
 
         engine = self._get_engine()
 
         with engine.connect() as conn:
-            rows = conn.execute(
-                sql,
-                {
-                    "embedding": embedding,
-                    "top_k": top_k
-                }
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
 
-        return [
-            {
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item: dict[str, Any] = {
                 "arxiv_id": row.arxiv_id,
                 "title": row.title,
                 "abstract": row.abstract,
-                "similarity": float(row.similarity)
+                "similarity": float(row.similarity),
+                "arxiv_url": f"https://arxiv.org/abs/{row.arxiv_id}",
             }
-            for row in rows
-        ]
+            authors = getattr(row, "authors", None)
+            if authors is not None:
+                item["authors"] = authors
+            categories = getattr(row, "categories", None)
+            if categories is not None:
+                item["categories"] = categories
+            update_date = getattr(row, "update_date", None)
+            if update_date is not None:
+                item["update_date"] = (
+                    update_date.isoformat()
+                    if hasattr(update_date, "isoformat")
+                    else str(update_date)
+                )
+            doi = getattr(row, "doi", None)
+            if doi:
+                item["doi"] = doi
+                item["doi_url"] = f"https://doi.org/{doi}"
+            results.append(item)
+
+        return results
 
 
 _semantic_search_instance: Optional[SemanticSearchService] = None
