@@ -357,6 +357,8 @@ class SchemaLinker:
         self,
         question: str,
         dataset_context: Optional[DatasetContext] = None,
+        *,
+        allow_single_table_fallback: bool = False,
     ) -> SchemaLinkingResult:
         """
         Analyzes the user question and maps it to the relevant PostgreSQL schema subset.
@@ -507,7 +509,9 @@ class SchemaLinker:
                 "colonne", "colonnes", "column", "columns", "fichier", "file",
                 "donnees", "data", "aperçu", "apercu", "echantillon", "sample",
             )
-            if any(identifier_is_mentioned(term) for term in generic_dataset_terms):
+            if allow_single_table_fallback or any(
+                identifier_is_mentioned(term) for term in generic_dataset_terms
+            ):
                 only_table = all_tables[0]
                 candidate_tables.append(only_table)
                 explicit_tables.add(only_table)

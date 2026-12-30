@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -18,6 +18,7 @@ from backend.api.schemas import (
     DatasetMetadataSchema,
     DatasetMode,
     HealthResponse,
+    PrivacyStatusResponse,
     SemanticReadinessSchema,
     SystemStatusResponse,
 )
@@ -27,6 +28,8 @@ from backend.ingestion.dataset_storage import (
     get_active_dataset,
     list_datasets,
 )
+from backend.security.auth import AuthenticatedUser, get_optional_user, require_admin
+from backend.services.llm_provider import provider_summary
 from backend.services.semantic_search_service import (
     MODEL_NAME as SEMANTIC_MODEL_NAME,
     get_semantic_search_service,
@@ -48,6 +51,7 @@ def _to_dataset_schema(item: dict[str, Any] | None) -> DatasetMetadataSchema | N
     return DatasetMetadataSchema(
         dataset_id=str(item["dataset_id"]),
         original_filename=str(item["original_filename"]),
+        display_name=str(item["display_name"]) if item.get("display_name") else None,
         table_name=str(item["table_name"]),
         schema_name=str(item.get("schema") or item.get("schema_name") or USER_SCHEMA),
         row_count=int(item["row_count"]),
@@ -55,6 +59,7 @@ def _to_dataset_schema(item: dict[str, Any] | None) -> DatasetMetadataSchema | N
         imported_at=imported_at.isoformat()
         if hasattr(imported_at, "isoformat")
         else (str(imported_at) if imported_at is not None else None),
+        owner_id=str(item["owner_id"]) if item.get("owner_id") else None,
         is_active=bool(item.get("is_active", False)),
     )
 
@@ -136,11 +141,17 @@ def _database_metrics() -> dict[str, Any]:
     }
 
 
-def _safe_user_datasets() -> tuple[list[DatasetMetadataSchema], DatasetMetadataSchema | None]:
+def _safe_user_datasets(
+    owner_id: Optional[str] = None,
+) -> tuple[list[DatasetMetadataSchema], DatasetMetadataSchema | None]:
     try:
-        items = [_to_dataset_schema(item) for item in list_datasets()]
+        raw_list = list_datasets() if owner_id is None else list_datasets(owner_id=owner_id)
+        items = [_to_dataset_schema(item) for item in raw_list]
         datasets = [item for item in items if item is not None]
-        active = _to_dataset_schema(get_active_dataset())
+        raw_active = (
+            get_active_dataset() if owner_id is None else get_active_dataset(owner_id=owner_id)
+        )
+        active = _to_dataset_schema(raw_active)
         return datasets, active
     except SQLAlchemyError as error:
         logger.warning("User dataset lookup failed: %s", type(error).__name__)
@@ -178,17 +189,19 @@ def system_status() -> SystemStatusResponse:
     )
     olist_available = any(t in metrics["public_tables"] for t in OLIST_TABLES)
 
+    summary = provider_summary(settings)
+
     return SystemStatusResponse(
         version=APP_VERSION,
         database_connected=metrics["connected"],
         database_name=settings.db.name,
         postgres_version=metrics["postgres_version"],
         pgvector_enabled=metrics["pgvector"],
-        llm_provider=settings.llm.provider,
-        llm_configured=bool(settings.llm.api_key and settings.llm.api_key.strip()),
-        llm_primary_model=settings.llm.model,
-        llm_fallback_models=list(settings.llm.fallback_models),
-        llm_fallback_enabled=settings.llm.fallback_enabled,
+        llm_provider=summary["provider"],
+        llm_configured=bool(summary["configured"]),
+        llm_primary_model=summary["model"],
+        llm_fallback_models=list(settings.llm.fallback_models) if summary["provider"] == "gemini" else [],
+        llm_fallback_enabled=settings.llm.fallback_enabled if summary["provider"] == "gemini" else False,
         semantic_search=semantic,
         arxiv_paper_count=metrics["arxiv_count"],
         olist_available=olist_available,
@@ -198,10 +211,50 @@ def system_status() -> SystemStatusResponse:
     )
 
 
+@router.get("/system/privacy", response_model=PrivacyStatusResponse)
+def privacy_status() -> PrivacyStatusResponse:
+    """Non-technical privacy summary shown to end users (zero model names or secrets)."""
+    settings = get_settings()
+    summary = provider_summary(settings)
+    is_local = bool(summary["local"])
+    if summary["local_only"]:
+        return PrivacyStatusResponse(
+            local_only=True,
+            active_provider_local=True,
+            mode_label="Mode local privé activé",
+            mode_description="Toutes vos analyses restent exclusivement sur votre serveur : aucune donnée n'est envoyée vers l'extérieur.",
+        )
+    if is_local:
+        return PrivacyStatusResponse(
+            local_only=False,
+            active_provider_local=True,
+            mode_label="Traitement local actif",
+            mode_description="Votre assistant fonctionne localement sur votre infrastructure.",
+        )
+    return PrivacyStatusResponse(
+        local_only=False,
+        active_provider_local=False,
+        mode_label="Assistant cloud sécurisé",
+        mode_description="Seules la structure de vos colonnes et vos questions sont utilisées pour préparer l'analyse.",
+    )
+
+
+@router.get("/admin/system/status", response_model=SystemStatusResponse)
+def admin_system_status(_admin: AuthenticatedUser = Depends(require_admin)) -> SystemStatusResponse:
+    """Administrator-only technical diagnostics endpoint."""
+    return system_status()
+
+
 @router.get("/dashboard", response_model=DashboardSummaryResponse)
-def dashboard_summary() -> DashboardSummaryResponse:
+def dashboard_summary(
+    user: Optional[AuthenticatedUser] = Depends(get_optional_user),
+) -> DashboardSummaryResponse:
     metrics = _database_metrics()
-    datasets, active_dataset = _safe_user_datasets()
+    datasets, active_dataset = (
+        _safe_user_datasets()
+        if user is None
+        else _safe_user_datasets(owner_id=user.user_id)
+    )
     semantic = _semantic_snapshot() if metrics["connected"] else SemanticReadinessSchema(
         ready=False,
         table_exists=False,

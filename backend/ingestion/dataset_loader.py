@@ -7,6 +7,8 @@ from typing import BinaryIO
 
 import pandas as pd
 
+from backend.config.settings import get_settings
+
 
 class DatasetImportError(Exception):
     """Raised when a dataset cannot be imported."""
@@ -49,6 +51,10 @@ def load_dataset(
             "Formats acceptés : CSV et JSON."
         )
 
+    security = get_settings().security
+    max_bytes = max(1, int(security.max_upload_mb)) * 1024 * 1024
+    max_rows = max(1, int(security.max_dataset_rows))
+
     try:
         uploaded_file.seek(0)
         content = uploaded_file.read()
@@ -56,16 +62,30 @@ def load_dataset(
         if not content:
             raise DatasetImportError("Le fichier est vide.")
 
+        if len(content) > max_bytes:
+            raise DatasetImportError(
+                f"Le fichier dépasse la taille maximale autorisée ({security.max_upload_mb} Mo)."
+            )
+
         buffer = BytesIO(content)
 
         if extension == ".csv":
             data = pd.read_csv(buffer, encoding="utf-8-sig")
         else:
-            data = pd.read_json(buffer)
+            try:
+                data = pd.read_json(buffer)
+            except ValueError:
+                buffer.seek(0)
+                data = pd.read_json(buffer, lines=True)
 
         if len(data.columns) == 0:
             raise DatasetImportError(
                 "Le fichier ne contient aucune colonne exploitable."
+            )
+
+        if len(data) > max_rows:
+            raise DatasetImportError(
+                f"Le fichier contient trop de lignes (maximum autorisé : {max_rows:,}).".replace(",", " ")
             )
 
         return data

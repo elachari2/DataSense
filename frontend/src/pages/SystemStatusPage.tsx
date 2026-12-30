@@ -33,7 +33,7 @@ export function SystemStatusPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiClient.getSystemStatus();
+      const res = await apiClient.getAdminSystemStatus();
       setStatus(res);
     } catch (err) {
       setError(

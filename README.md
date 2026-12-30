@@ -1,12 +1,65 @@
-# DataSense — Assistant Intelligent d'Analyse arXiv
+# DataSense — Plateforme d'Analyse Conversationnelle de Données
 
-DataSense permet d'interroger en langage naturel les métadonnées et résumés des publications **arXiv**, avec **Google Gemini API**, **PostgreSQL** et **pgvector**.
+**DataSense** permet à n'importe quel utilisateur — sans compétences en SQL, Python ou data science — d'importer ses propres jeux de données (**CSV / JSON**), d'en comprendre automatiquement la structure et la qualité, et de poser des questions en langage naturel (français ou anglais) pour obtenir des **chiffres vérifiés**, des **recherches sémantiques**, des **analyses hybrides** et des **graphiques pertinents**.
 
-Le snapshot JSONL de 5,4 Go est lu en flux et n'est pas chargé en mémoire ni versionné dans Git. L'application route les questions vers le pipeline SQL sécurisé, la recherche sémantique des résumés, ou les deux.
+Deux corpus de démonstration et de validation restent intégrés en option (**Olist E-commerce** et **arXiv Research**), tout en plaçant les **jeux de données personnels** au cœur de l'expérience utilisateur.
 
 ---
 
-## 1. Architecture du Projet (Sprint 3 — Baseline A)
+## 1. Nouveautés Produit & Architecture
+
+- **Compréhension automatique persistante (`backend/services/dataset_understanding.py`)** : inférence de domaine, rôles des colonnes, signification métier et confiance, détection d'anomalies et de doublons, détection d'ambiguïtés nécessitant confirmation humaine, et questions suggérées basées sur les vraies colonnes.
+- **Orchestrateur conversationnel unifié (`backend/services/analysis_service.py`)** : routage automatique (`exploration`, `data_quality`, `clarification_required`, `structured`, `semantic`, `hybrid`) avec mémoire conversationnelle persistante (`user_datasets.conversations`).
+- **Moteur de visualisation validé côté backend (`backend/services/visualization_engine.py`)** : sélection déterministe (`kpi`, `bar`, `grouped_bar`, `line`, `donut`, `scatter`, `table`) à partir des résultats réels.
+- **Intelligence Hybride réelle** : croisement vérifié par identifiants communs entre indicateurs chiffrés PostgreSQL et extraits sémantiques (`pgvector` + `paraphrase-multilingual-MiniLM-L12-v2`) sur les datasets utilisateurs comme sur la démo Olist (`reviews_semantic` + `order_items`).
+- **Fournisseurs IA & Mode Local Privé (`backend/services/llm_provider.py`)** : abstraction `LLMProvider` supportant **Gemini** et **Ollama** (`LOCAL_ONLY=true` empêche toute sortie de données hors infrastructure). Voir [docs/LOCAL_LLM_EVALUATION.md](docs/LOCAL_LLM_EVALUATION.md).
+- **Sécurité & Isolation (`backend/security/auth.py`, `sql_validator.py`)** : comptes utilisateurs (`scrypt` + jetons HMAC-SHA256), isolation stricte des datasets et conversations (HTTP 403), validation AST SQLGlot + exécution PostgreSQL `READ ONLY`.
+- **Interface Web React + TypeScript + Tailwind + Recharts (`frontend/`)** : conçue pour des utilisateurs non techniques (aucun SQL, schéma ou nom de modèle technique exposé dans l'interface standard).
+
+---
+
+## 2. Démarrage Rapide sous Windows PowerShell
+
+### Prérequis
+- Python 3.12 (`.venv`)
+- Node.js 18+ & npm
+- Docker Desktop (conteneur PostgreSQL 16 + pgvector `datasense_db` sur le port `5544`)
+
+### 1. Démarrer PostgreSQL + pgvector
+```powershell
+docker compose up -d postgres
+```
+
+### 2. Lancer l'API FastAPI (Terminal 1)
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.api.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+### 3. Lancer l'interface Web React (Terminal 2)
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Application disponible sur `http://127.0.0.1:5173` (documentation API interactive réservée aux développeurs sur `http://127.0.0.1:8000/docs`).
+
+### Lancer les tests automatisés
+```powershell
+# Backend (unitaires + intégration + scénarios E2E)
+.\.venv\Scripts\python.exe -m pytest -q
+
+# Frontend (Vitest + compilation TypeScript/Vite)
+cd frontend
+npm test
+npm run build
+```
+
+---
+
+## 3. Architecture Référence Historique (Baseline)
+
+DataSense conserve intégralement les pipelines et scripts historiques d'ingestion et d'évaluation :
 
 ```
 DataSense/

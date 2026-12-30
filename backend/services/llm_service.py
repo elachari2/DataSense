@@ -358,6 +358,22 @@ def gemini_error_message(
         "GEMINI_API_ERROR": (
             f"Gemini a refusé la requête ({status_text}). Vérifiez la configuration."
         ),
+        "OLLAMA_UNAVAILABLE": (
+            "Le moteur d'IA local ne répond pas. Vérifiez qu'Ollama est démarré."
+        ),
+        "OLLAMA_MODEL_MISSING": (
+            "Le modèle d'IA local n'est pas installé. Installez-le avec Ollama puis réessayez."
+        ),
+        "OLLAMA_TIMEOUT": (
+            "Le moteur d'IA local a mis trop de temps à répondre. Réessayez ou "
+            "utilisez un modèle plus léger."
+        ),
+        "OLLAMA_ERROR": (
+            "Le moteur d'IA local a rencontré une erreur. Réessayez dans un instant."
+        ),
+        "LLM_INVALID_RESPONSE": (
+            "Le moteur d'IA n'a pas fourni de réponse exploitable. Reformulez votre question."
+        ),
     }
     return messages.get(
         error_code or "",
@@ -376,6 +392,9 @@ class LLMServiceError(RuntimeError):
 
 class GeminiLLMService:
     """Service wrapping Google GenAI SDK for Gemini models."""
+
+    provider_name = "gemini"
+    is_local = False
 
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or get_settings()
@@ -775,12 +794,31 @@ class GeminiLLMService:
         )
 
 
-_llm_service_instance: Optional[GeminiLLMService] = None
+_llm_service_instance: Optional[Any] = None
 
 
-def get_llm_service() -> GeminiLLMService:
-    """Returns singleton GeminiLLMService instance."""
+def _build_llm_service(settings: Settings):
+    provider = settings.llm.effective_provider
+    if provider == "ollama":
+        from backend.services.llm_provider import OllamaLLMService
+
+        return OllamaLLMService(settings=settings)
+    if provider == "gemini":
+        return GeminiLLMService(settings=settings)
+    raise ValueError(f"Unsupported LLM_PROVIDER: {provider!r}")
+
+
+def get_llm_service(settings: Optional[Settings] = None):
+    """Return the LLM provider selected by configuration.
+
+    ``LOCAL_ONLY=true`` always selects the local Ollama provider so the Gemini
+    client is never created. Any unknown provider name is rejected explicitly.
+    When ``settings`` is provided, returns an instance configured with those
+    settings without mutating the shared singleton.
+    """
     global _llm_service_instance
+    if settings is not None:
+        return _build_llm_service(settings)
     if _llm_service_instance is None:
-        _llm_service_instance = GeminiLLMService()
+        _llm_service_instance = _build_llm_service(get_settings())
     return _llm_service_instance

@@ -52,6 +52,12 @@ class SQLValidator:
     """Parses PostgreSQL SQL and permits only bounded, read-only SELECT queries."""
 
     _FORBIDDEN_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
+    _SQLGLOT_FUNCTION_ALIASES = {
+        "timestamp_trunc": "date_trunc",
+        "str_to_date": "to_date",
+        "str_to_time": "to_timestamp",
+        "time_to_str": "to_char",
+    }
 
     FORBIDDEN_FUNCTIONS = frozenset({
         "pg_sleep",
@@ -355,15 +361,18 @@ class SQLValidator:
 
     def _validate_functions(self, root: exp.Expr) -> Optional[str]:
         for function in root.find_all(exp.Func):
-            if isinstance(function, (exp.And, exp.Or, exp.Not)):
+            if isinstance(function, (exp.And, exp.Or, exp.Not, exp.Case)):
+                continue
+            if isinstance(function, exp.If) and isinstance(function.parent, exp.Case):
                 continue
             if isinstance(function.parent, exp.Dot) and function.parent.expression is function:
                 return "Schema-qualified SQL functions are not permitted."
 
             name = function.name if isinstance(function, exp.Anonymous) else function.sql_name()
             normalized_name = name.lower()
-            if normalized_name == "timestamp_trunc":
-                normalized_name = "date_trunc"
+            normalized_name = self._SQLGLOT_FUNCTION_ALIASES.get(
+                normalized_name, normalized_name
+            )
             if normalized_name in self.FORBIDDEN_FUNCTIONS:
                 return f"Function '{name}' is forbidden."
             if normalized_name not in self.ALLOWED_FUNCTIONS:

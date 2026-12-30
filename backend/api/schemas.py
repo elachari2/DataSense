@@ -28,11 +28,13 @@ class SemanticReadinessSchema(BaseModel):
 class DatasetMetadataSchema(BaseModel):
     dataset_id: str
     original_filename: str
+    display_name: Optional[str] = None
     table_name: str
     schema_name: str = "user_datasets"
     row_count: int
     column_count: int
     imported_at: Optional[str] = None
+    owner_id: Optional[str] = None
     is_active: bool
 
 
@@ -106,6 +108,7 @@ class DatasetProfileResponse(BaseModel):
 class DatasetImportResponse(BaseModel):
     dataset: DatasetMetadataSchema
     profile: DatasetProfileSchema
+    understanding_profile: Optional[dict[str, Any]] = None
 
 
 class DatasetListResponse(BaseModel):
@@ -315,3 +318,148 @@ class ArxivSummaryResponse(BaseModel):
     yearly_counts: list[ArxivYearCountSchema]
     top_categories: list[ArxivCategoryCountSchema]
     manifest: Optional[dict[str, Any]] = None
+
+
+# --------------------------------------------------------------------------- #
+# Auth, Understanding, Conversations & Unified Non-Technical Analysis
+# --------------------------------------------------------------------------- #
+
+
+class AuthRegisterRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=200)
+    password: str = Field(..., min_length=1, max_length=200)
+    display_name: str = Field(..., min_length=1, max_length=120)
+
+
+class AuthLoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=200)
+    password: str = Field(..., min_length=1, max_length=200)
+
+
+class UserInfoSchema(BaseModel):
+    user_id: str
+    email: str
+    display_name: str
+    role: str = "user"
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserInfoSchema
+
+
+class DatasetRenameRequest(BaseModel):
+    display_name: str = Field(..., min_length=1, max_length=120)
+
+
+class ColumnConfirmRequest(BaseModel):
+    column: str = Field(..., min_length=1, max_length=100)
+    meaning: Optional[str] = None
+    description: Optional[str] = Field(default=None, max_length=300)
+    ambiguity_id: Optional[str] = None
+
+
+class ConversationCreateRequest(BaseModel):
+    dataset_scope: str = Field(..., min_length=1, max_length=100)
+    title: str = Field(default="Nouvelle analyse", min_length=1, max_length=120)
+
+
+class ConversationMessageSchema(BaseModel):
+    message_id: int
+    conversation_id: str
+    role: str
+    content: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: Optional[str] = None
+
+
+class ConversationSummarySchema(BaseModel):
+    conversation_id: str
+    owner_id: Optional[str] = None
+    dataset_scope: str
+    title: str
+    message_count: int = 0
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class ConversationDetailSchema(BaseModel):
+    conversation_id: str
+    owner_id: Optional[str] = None
+    dataset_scope: str
+    title: str
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    messages: list[ConversationMessageSchema] = Field(default_factory=list)
+
+
+class VerifiedNumbersSchema(BaseModel):
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+
+
+class TextualEvidenceSchema(BaseModel):
+    entity: Optional[str] = None
+    entity_label: Optional[str] = None
+    excerpt: str
+    relevance: Optional[float] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ClarificationOptionSchema(BaseModel):
+    ambiguity_id: str
+    column: str
+    label: str
+    meaning: str
+
+
+class VisualizationKPISchema(BaseModel):
+    column: str
+    label: str
+    value: Any
+
+
+class VisualizationSpecSchema(BaseModel):
+    type: Literal["none", "kpi", "bar", "grouped_bar", "line", "donut", "scatter", "table"] = "none"
+    title: Optional[str] = None
+    description: Optional[str] = None
+    x_column: Optional[str] = None
+    y_columns: list[str] = Field(default_factory=list)
+    kpis: list[VisualizationKPISchema] = Field(default_factory=list)
+    data: list[dict[str, Any]] = Field(default_factory=list)
+    data_columns: list[str] = Field(default_factory=list)
+    column_labels: dict[str, str] = Field(default_factory=dict)
+
+
+class AnalyzeRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    dataset_id: Optional[str] = None
+    demo_mode: Optional[Literal["olist", "arxiv"]] = None
+    conversation_id: Optional[str] = None
+
+
+class AnalyzeResponse(BaseModel):
+    conversation_id: Optional[str] = None
+    status: str
+    analysis_type: str
+    answer: str
+    verified_numbers: Optional[VerifiedNumbersSchema] = None
+    textual_evidence: list[TextualEvidenceSchema] = Field(default_factory=list)
+    interpretation: Optional[str] = None
+    visualization: Optional[VisualizationSpecSchema] = None
+    clarification_options: list[ClarificationOptionSchema] = Field(default_factory=list)
+    follow_up_questions: list[str] = Field(default_factory=list)
+    dataset_name: str = ""
+    notice: Optional[str] = None
+    duration_seconds: float = 0.0
+    sql: Optional[str] = None
+    error_code: Optional[str] = None
+
+
+class PrivacyStatusResponse(BaseModel):
+    local_only: bool
+    active_provider_local: bool
+    mode_label: str
+    mode_description: str

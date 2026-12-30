@@ -1,79 +1,95 @@
 import {
-  Activity,
-  Bot,
-  Database,
-  LayoutDashboard,
+  Compass,
+  FolderOpen,
+  Home,
+  LogIn,
+  LogOut,
   Menu,
-  Search,
+  MessageSquareText,
   Settings,
-  Table2,
+  ShieldCheck,
+  Sparkles,
+  UserCircle2,
   X,
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import type { PageId } from '../types/api';
+import type { PageId, PrivacyStatus, UserInfo } from '../types/api';
 
 interface LayoutProps {
   activePage: PageId;
   onNavigate: (page: PageId) => void;
-  dbConnected: boolean | null;
   activeDatasetLabel: string | null;
+  privacy: PrivacyStatus | null;
+  user: UserInfo | null;
+  onOpenAuth: () => void;
+  onLogout: () => void;
   children: ReactNode;
 }
 
-const NAV_ITEMS: {
+const BASE_NAV_ITEMS: {
   id: PageId;
   label: string;
   subtitle: string;
-  icon: typeof LayoutDashboard;
+  icon: typeof Home;
 }[] = [
   {
-    id: 'dashboard',
-    label: 'Tableau de bord',
-    subtitle: 'Vue globale & métriques',
-    icon: LayoutDashboard,
+    id: 'home',
+    label: 'Accueil',
+    subtitle: 'Importer et démarrer',
+    icon: Home,
   },
   {
-    id: 'datasets',
-    label: 'Gestion des données',
-    subtitle: 'Import CSV/JSON & profilage',
-    icon: Database,
+    id: 'overview',
+    label: 'Aperçu des données',
+    subtitle: 'Compréhension & qualité',
+    icon: Sparkles,
   },
   {
     id: 'assistant',
-    label: 'Assistant IA',
-    subtitle: 'NL2SQL Gemini & synthèses',
-    icon: Bot,
+    label: 'Assistant',
+    subtitle: 'Questions & graphiques',
+    icon: MessageSquareText,
   },
   {
-    id: 'semantic',
-    label: 'Recherche sémantique',
-    subtitle: 'Publications arXiv & pgvector',
-    icon: Search,
+    id: 'datasets',
+    label: 'Mes données',
+    subtitle: 'Fichiers & aperçu',
+    icon: FolderOpen,
   },
   {
-    id: 'explorer',
-    label: 'Explorateur de données',
-    subtitle: 'Pagination serveur & stats',
-    icon: Table2,
-  },
-  {
-    id: 'status',
-    label: 'État du système',
-    subtitle: 'PostgreSQL, IA & diagnostics',
-    icon: Settings,
+    id: 'demos',
+    label: 'Démonstrations',
+    subtitle: 'Exemples optionnels',
+    icon: Compass,
   },
 ];
 
 export function Layout({
   activePage,
   onNavigate,
-  dbConnected,
   activeDatasetLabel,
+  privacy,
+  user,
+  onOpenAuth,
+  onLogout,
   children,
 }: LayoutProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const currentNav = NAV_ITEMS.find((item) => item.id === activePage) ?? NAV_ITEMS[0];
+  const navItems =
+    user?.role === 'admin'
+      ? [
+          ...BASE_NAV_ITEMS,
+          {
+            id: 'admin' as PageId,
+            label: 'Administration',
+            subtitle: 'Diagnostics techniques',
+            icon: Settings,
+          },
+        ]
+      : BASE_NAV_ITEMS;
+
+  const currentNav = navItems.find((item) => item.id === activePage) ?? navItems[0];
 
   const handleSelect = (id: PageId) => {
     onNavigate(id);
@@ -84,15 +100,15 @@ export function Layout({
     <div className="flex h-full flex-col bg-slate-950 text-slate-100">
       <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-4">
         <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm">
-            <Activity className="h-5 w-5" />
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
+            <Sparkles className="h-5 w-5" />
           </div>
           <div>
             <div className="text-base font-semibold tracking-tight text-white">
               DataSense
             </div>
-            <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-              Analytics &amp; RAG Studio
+            <div className="text-[11px] font-medium text-slate-400">
+              Votre analyste personnel
             </div>
           </div>
         </div>
@@ -107,7 +123,7 @@ export function Layout({
       </div>
 
       <nav aria-label="Navigation principale" className="mt-4 flex-1 space-y-1 px-3">
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = item.id === activePage;
           return (
@@ -115,9 +131,9 @@ export function Layout({
               key={item.id}
               type="button"
               onClick={() => handleSelect(item.id)}
-              className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors ${
+              className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${
                 isActive
-                  ? 'bg-indigo-600/90 text-white shadow-sm'
+                  ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
               }`}
             >
@@ -141,37 +157,29 @@ export function Layout({
         })}
       </nav>
 
-      <div className="border-t border-slate-800/80 p-4 text-xs text-slate-400">
-        <div className="flex items-center justify-between">
-          <span>PostgreSQL + pgvector</span>
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-              dbConnected === true
-                ? 'bg-emerald-500/15 text-emerald-300'
-                : dbConnected === false
-                  ? 'bg-rose-500/15 text-rose-300'
-                  : 'bg-slate-800 text-slate-300'
-            }`}
+      <div className="space-y-2.5 border-t border-slate-800/80 p-4 text-xs text-slate-300">
+        {activeDatasetLabel && (
+          <div className="rounded-xl bg-slate-900 px-3 py-2">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400">
+              Jeu de données actif
+            </div>
+            <div className="mt-0.5 truncate font-medium text-white">
+              {activeDatasetLabel}
+            </div>
+          </div>
+        )}
+
+        {privacy && (
+          <div
+            className="flex items-center gap-2 rounded-xl bg-slate-900/70 px-3 py-2 text-[11px] text-slate-300"
+            title={privacy.mode_description}
           >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                dbConnected === true
-                  ? 'bg-emerald-400'
-                  : dbConnected === false
-                    ? 'bg-rose-400'
-                    : 'bg-slate-400'
+            <ShieldCheck
+              className={`h-4 w-4 shrink-0 ${
+                privacy.active_provider_local ? 'text-emerald-400' : 'text-indigo-400'
               }`}
             />
-            {dbConnected === true
-              ? 'Connecté'
-              : dbConnected === false
-                ? 'Hors ligne'
-                : 'Vérification'}
-          </span>
-        </div>
-        {activeDatasetLabel && (
-          <div className="mt-2 truncate rounded bg-slate-900 px-2.5 py-1.5 text-[11px] text-slate-300">
-            Dataset actif : <span className="font-medium text-white">{activeDatasetLabel}</span>
+            <span className="truncate">{privacy.mode_label}</span>
           </div>
         )}
       </div>
@@ -208,41 +216,53 @@ export function Layout({
                 {currentNav.label}
               </h1>
               <p className="hidden text-xs text-slate-500 sm:block">
-                DataSense · {currentNav.subtitle}
+                {currentNav.subtitle}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
             {activeDatasetLabel && (
-              <span className="hidden rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 md:inline-flex">
-                Actif : {activeDatasetLabel}
-              </span>
+              <button
+                type="button"
+                onClick={() => onNavigate('overview')}
+                className="hidden items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 md:inline-flex"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {activeDatasetLabel}
+              </button>
             )}
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
-                dbConnected === true
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                  : dbConnected === false
-                    ? 'border-rose-200 bg-rose-50 text-rose-700'
-                    : 'border-slate-200 bg-slate-100 text-slate-600'
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  dbConnected === true
-                    ? 'bg-emerald-500'
-                    : dbConnected === false
-                      ? 'bg-rose-500'
-                      : 'bg-slate-400'
-                }`}
-              />
-              {dbConnected === true ? 'PostgreSQL OK' : dbConnected === false ? 'DB hors ligne' : 'Connexion...'}
-            </span>
+
+            {user ? (
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700">
+                  <UserCircle2 className="h-4 w-4 text-indigo-600" />
+                  {user.display_name}
+                </span>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100"
+                  title="Se déconnecter"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Déconnexion</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenAuth}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                Connexion
+              </button>
+            )}
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">{children}</main>
+        <main className="mx-auto w-full max-w-6xl flex-1 p-4 sm:p-6">{children}</main>
       </div>
     </div>
   );

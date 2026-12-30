@@ -1,22 +1,35 @@
 
 """PostgreSQL storage, selection, and server-side exploration for user datasets."""
 
+from __future__ import annotations
+
 import json
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import pandas as pd
 from sqlalchemy import inspect, text
 
+from backend.services.dataset_understanding import (
+    convert_temporal_columns,
+    delete_profile,
+    load_profile,
+    sanitize_user_text,
+    save_profile,
+)
 from src.db import get_engine
+
+if TYPE_CHECKING:
+    from backend.security.auth import AuthenticatedUser
 
 
 SCHEMA_NAME = "user_datasets"
 METADATA_TABLE = "dataset_metadata"
 _DATASET_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_SAFE_USER_TABLE_RE = re.compile(r"^dataset_[0-9a-f]{32}$")
 
 
 def _serialize_nested_cell(value: Any) -> Any:
@@ -30,7 +43,7 @@ def _serialize_nested_cell(value: Any) -> Any:
 
 def _prepare_storage_dataframe(data: pd.DataFrame) -> pd.DataFrame:
     """Return a copy safe for SQL insertion without mutating the caller's DataFrame."""
-    prepared = data.copy()
+    prepared, _ = convert_temporal_columns(data)
     for column in prepared.columns:
         series = prepared[column]
         if series.dtype == object and series.map(
@@ -101,13 +114,71 @@ def _ensure_storage(connection) -> None:
         """)
     )
 
+    connection.execute(
+        text(
+            f"ALTER TABLE {SCHEMA_NAME}.{METADATA_TABLE} "
+            "ADD COLUMN IF NOT EXISTS owner_id VARCHAR(32)"
+        )
+    )
+    connection.execute(
+        text(
+            f"ALTER TABLE {SCHEMA_NAME}.{METADATA_TABLE} "
+            "ADD COLUMN IF NOT EXISTS display_name TEXT"
+        )
+    )
 
-def store_dataset(data: pd.DataFrame, filename: str) -> dict:
+
+def _friendly_default_name(filename: str) -> str:
+    stem = Path(filename).stem.replace("_", " ").replace("-", " ").strip()
+    if not stem:
+        return Path(filename).name
+    return stem[:120]
+
+
+def assert_dataset_access_raw(
+    dataset: dict[str, Any],
+    *,
+    owner_id: str | None = None,
+    is_admin: bool = False,
+) -> None:
+    """Verify that the caller owns an owned dataset (or is an administrator)."""
+    ds_owner = dataset.get("owner_id")
+    if not ds_owner:
+        return
+    if is_admin:
+        return
+    if owner_id is None:
+        raise PermissionError("Accès refusé à ce jeu de données.")
+    if str(ds_owner) != str(owner_id):
+        raise PermissionError(
+            "Accès refusé : ce jeu de données appartient à un autre utilisateur."
+        )
+
+
+def assert_dataset_access(
+    dataset: dict[str, Any],
+    user: AuthenticatedUser | None,
+) -> None:
+    """Verify user ownership against a dataset record."""
+    assert_dataset_access_raw(
+        dataset,
+        owner_id=user.user_id if user is not None else None,
+        is_admin=(user is not None and user.role == "admin"),
+    )
+
+
+def store_dataset(
+    data: pd.DataFrame,
+    filename: str,
+    *,
+    owner_id: str | None = None,
+    display_name: str | None = None,
+) -> dict:
     """
     Store an uploaded dataset in PostgreSQL.
 
     Each dataset receives a unique table name.
-    The latest successfully imported dataset becomes active.
+    The latest successfully imported dataset becomes active within the user's scope.
     """
 
     _validate_dataset(data, filename)
@@ -115,6 +186,12 @@ def store_dataset(data: pd.DataFrame, filename: str) -> dict:
     dataset_id = uuid4().hex
     table_name = f"dataset_{dataset_id}"
     prepared_data = _prepare_storage_dataframe(data)
+    clean_filename = Path(filename).name
+    clean_display_name = (
+        sanitize_user_text(display_name)[:120]
+        if display_name and display_name.strip()
+        else _friendly_default_name(clean_filename)
+    )
 
     engine = get_engine()
 
@@ -132,14 +209,24 @@ def store_dataset(data: pd.DataFrame, filename: str) -> dict:
             method="multi",
         )
 
-        # Deactivate the previously selected dataset.
-        connection.execute(
-            text(f"""
-                UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
-                SET is_active = FALSE
-                WHERE is_active = TRUE
-            """)
-        )
+        # Deactivate the previously selected dataset in the same ownership scope.
+        if owner_id is not None:
+            connection.execute(
+                text(f"""
+                    UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
+                    SET is_active = FALSE
+                    WHERE is_active = TRUE AND owner_id = :owner_id
+                """),
+                {"owner_id": owner_id},
+            )
+        else:
+            connection.execute(
+                text(f"""
+                    UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
+                    SET is_active = FALSE
+                    WHERE is_active = TRUE AND owner_id IS NULL
+                """)
+            )
 
         # Register the newly imported dataset.
         connection.execute(
@@ -148,77 +235,136 @@ def store_dataset(data: pd.DataFrame, filename: str) -> dict:
                 (
                     dataset_id,
                     original_filename,
+                    display_name,
                     table_name,
                     row_count,
                     column_count,
+                    owner_id,
                     is_active
                 )
                 VALUES (
                     :dataset_id,
                     :filename,
+                    :display_name,
                     :table_name,
                     :row_count,
                     :column_count,
+                    :owner_id,
                     TRUE
                 )
             """),
             {
                 "dataset_id": dataset_id,
-                "filename": Path(filename).name,
+                "filename": clean_filename,
+                "display_name": clean_display_name,
                 "table_name": table_name,
                 "row_count": len(data),
                 "column_count": len(data.columns),
+                "owner_id": owner_id,
             },
         )
 
     return {
         "dataset_id": dataset_id,
-        "original_filename": Path(filename).name,
+        "original_filename": clean_filename,
+        "display_name": clean_display_name,
         "table_name": table_name,
         "schema": SCHEMA_NAME,
         "row_count": len(data),
         "column_count": len(data.columns),
+        "owner_id": owner_id,
         "is_active": True,
     }
 
 
-def get_active_dataset() -> dict | None:
-    """Return metadata for the currently active dataset."""
+def _metadata_has_owner_column(engine) -> bool:
+    cols = {col["name"] for col in inspect(engine).get_columns(METADATA_TABLE, schema=SCHEMA_NAME)}
+    return "owner_id" in cols
+
+
+def get_active_dataset(owner_id: str | None = None) -> dict | None:
+    """Return metadata for the currently active dataset in the given scope."""
 
     engine = get_engine()
 
     if not inspect(engine).has_table(METADATA_TABLE, schema=SCHEMA_NAME):
         return None
 
+    has_owner = _metadata_has_owner_column(engine)
     with engine.connect() as connection:
-        result = connection.execute(
-            text(f"""
-                SELECT *
-                FROM {SCHEMA_NAME}.{METADATA_TABLE}
-                WHERE is_active = TRUE
-                LIMIT 1
-            """)
-        ).mappings().first()
+        if not has_owner:
+            result = connection.execute(
+                text(f"""
+                    SELECT *
+                    FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                    WHERE is_active = TRUE
+                    LIMIT 1
+                """)
+            ).mappings().first()
+        elif owner_id is not None:
+            result = connection.execute(
+                text(f"""
+                    SELECT *
+                    FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                    WHERE is_active = TRUE AND owner_id = :owner_id
+                    LIMIT 1
+                """),
+                {"owner_id": owner_id},
+            ).mappings().first()
+        else:
+            result = connection.execute(
+                text(f"""
+                    SELECT *
+                    FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                    WHERE is_active = TRUE AND owner_id IS NULL
+                    LIMIT 1
+                """)
+            ).mappings().first()
 
     return dict(result) if result else None
 
 
-def list_datasets() -> list[dict]:
-    """Return all imported datasets, newest first."""
+def list_datasets(
+    owner_id: str | None = None,
+    *,
+    include_all: bool = False,
+) -> list[dict]:
+    """Return imported datasets in the requested ownership scope, newest first."""
 
     engine = get_engine()
 
     if not inspect(engine).has_table(METADATA_TABLE, schema=SCHEMA_NAME):
         return []
 
+    has_owner = _metadata_has_owner_column(engine)
     with engine.connect() as connection:
-        results = connection.execute(
-            text(f"""
-                SELECT *
-                FROM {SCHEMA_NAME}.{METADATA_TABLE}
-                ORDER BY imported_at DESC
-            """)
-        ).mappings().all()
+        if include_all or not has_owner:
+            results = connection.execute(
+                text(f"""
+                    SELECT *
+                    FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                    ORDER BY imported_at DESC
+                """)
+            ).mappings().all()
+        elif owner_id is not None:
+            results = connection.execute(
+                text(f"""
+                    SELECT *
+                    FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                    WHERE owner_id = :owner_id
+                    ORDER BY imported_at DESC
+                """),
+                {"owner_id": owner_id},
+            ).mappings().all()
+        else:
+            results = connection.execute(
+                text(f"""
+                    SELECT *
+                    FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                    WHERE owner_id IS NULL
+                    ORDER BY imported_at DESC
+                """)
+            ).mappings().all()
 
     return [dict(row) for row in results]
 
@@ -245,7 +391,12 @@ def get_dataset(dataset_id: str) -> dict | None:
     return dict(result) if result else None
 
 
-def select_active_dataset(dataset_id: str) -> dict:
+def select_active_dataset(
+    dataset_id: str,
+    *,
+    owner_id: str | None = None,
+    is_admin: bool = False,
+) -> dict:
     """Mark the specified imported dataset as active inside a transaction."""
     clean_id = _validated_dataset_id(dataset_id)
     engine = get_engine()
@@ -253,6 +404,7 @@ def select_active_dataset(dataset_id: str) -> dict:
     if not inspect(engine).has_table(METADATA_TABLE, schema=SCHEMA_NAME):
         raise LookupError("Aucun dataset utilisateur importé.")
 
+    has_owner = _metadata_has_owner_column(engine)
     with engine.begin() as connection:
         existing = connection.execute(
             text(f"""
@@ -266,14 +418,40 @@ def select_active_dataset(dataset_id: str) -> dict:
         if existing is None:
             raise LookupError(f"Dataset introuvable : {clean_id}")
 
-        connection.execute(
-            text(f"""
-                UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
-                SET is_active = FALSE
-                WHERE is_active = TRUE AND dataset_id <> :dataset_id
-            """),
-            {"dataset_id": clean_id},
+        existing_dict = dict(existing)
+        assert_dataset_access_raw(
+            existing_dict, owner_id=owner_id, is_admin=is_admin
         )
+        scope_owner = existing_dict.get("owner_id")
+
+        if not has_owner:
+            connection.execute(
+                text(f"""
+                    UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
+                    SET is_active = FALSE
+                    WHERE is_active = TRUE AND dataset_id <> :dataset_id
+                """),
+                {"dataset_id": clean_id},
+            )
+        elif scope_owner is not None:
+            connection.execute(
+                text(f"""
+                    UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
+                    SET is_active = FALSE
+                    WHERE is_active = TRUE AND owner_id = :owner_id AND dataset_id <> :dataset_id
+                """),
+                {"owner_id": scope_owner, "dataset_id": clean_id},
+            )
+        else:
+            connection.execute(
+                text(f"""
+                    UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
+                    SET is_active = FALSE
+                    WHERE is_active = TRUE AND owner_id IS NULL AND dataset_id <> :dataset_id
+                """),
+                {"dataset_id": clean_id},
+            )
+
         updated = connection.execute(
             text(f"""
                 UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
@@ -285,6 +463,151 @@ def select_active_dataset(dataset_id: str) -> dict:
         ).mappings().first()
 
     return dict(updated)
+
+
+def rename_dataset(
+    dataset_id: str,
+    new_name: str,
+    *,
+    owner_id: str | None = None,
+    is_admin: bool = False,
+) -> dict:
+    """Rename a user dataset's friendly display name and sync its persisted profile."""
+    clean_id = _validated_dataset_id(dataset_id)
+    clean_name = sanitize_user_text(new_name)[:120]
+    if not clean_name:
+        raise ValueError("Le nouveau nom ne peut pas être vide.")
+
+    engine = get_engine()
+    if not inspect(engine).has_table(METADATA_TABLE, schema=SCHEMA_NAME):
+        raise LookupError("Aucun dataset utilisateur importé.")
+
+    with engine.begin() as connection:
+        _ensure_storage(connection)
+        existing = connection.execute(
+            text(
+                f"SELECT * FROM {SCHEMA_NAME}.{METADATA_TABLE} WHERE dataset_id = :dataset_id LIMIT 1"
+            ),
+            {"dataset_id": clean_id},
+        ).mappings().first()
+        if existing is None:
+            raise LookupError(f"Dataset introuvable : {clean_id}")
+        assert_dataset_access_raw(dict(existing), owner_id=owner_id, is_admin=is_admin)
+
+        updated = connection.execute(
+            text(
+                f"""
+                UPDATE {SCHEMA_NAME}.{METADATA_TABLE}
+                SET display_name = :display_name
+                WHERE dataset_id = :dataset_id
+                RETURNING *
+                """
+            ),
+            {"dataset_id": clean_id, "display_name": clean_name},
+        ).mappings().first()
+
+    try:
+        stored_profile = load_profile(clean_id)
+        if stored_profile is not None:
+            profile_data, confirmations = stored_profile
+            profile_data["dataset_name"] = clean_name
+            save_profile(clean_id, profile_data, confirmations)
+    except Exception:
+        pass
+
+    return dict(updated)
+
+
+def delete_dataset(
+    dataset_id: str,
+    *,
+    owner_id: str | None = None,
+    is_admin: bool = False,
+) -> dict[str, Any]:
+    """Safely delete a user-uploaded dataset table and its associated metadata/embeddings."""
+    clean_id = _validated_dataset_id(dataset_id)
+    engine = get_engine()
+
+    if not inspect(engine).has_table(METADATA_TABLE, schema=SCHEMA_NAME):
+        raise LookupError("Aucun dataset utilisateur importé.")
+
+    with engine.begin() as connection:
+        _ensure_storage(connection)
+        existing = connection.execute(
+            text(
+                f"SELECT * FROM {SCHEMA_NAME}.{METADATA_TABLE} WHERE dataset_id = :dataset_id LIMIT 1"
+            ),
+            {"dataset_id": clean_id},
+        ).mappings().first()
+        if existing is None:
+            raise LookupError(f"Dataset introuvable : {clean_id}")
+
+        row = dict(existing)
+        assert_dataset_access_raw(row, owner_id=owner_id, is_admin=is_admin)
+
+        table_name = str(row["table_name"])
+        if not _SAFE_USER_TABLE_RE.fullmatch(table_name):
+            raise ValueError("Nom de table utilisateur invalide pour la suppression.")
+
+        # Drop only the user-scoped table inside user_datasets schema.
+        connection.execute(
+            text(f"DROP TABLE IF EXISTS {_quote_ident(SCHEMA_NAME)}.{_quote_ident(table_name)}")
+        )
+
+        # Clean up optional dependent tables if initialized.
+        if connection.execute(text(f"SELECT to_regclass('{SCHEMA_NAME}.dataset_profiles')")).scalar():
+            delete_profile(connection, clean_id)
+        if connection.execute(text(f"SELECT to_regclass('{SCHEMA_NAME}.dataset_text_embeddings')")).scalar():
+            connection.execute(
+                text(f"DELETE FROM {SCHEMA_NAME}.dataset_text_embeddings WHERE dataset_id = :d"),
+                {"d": clean_id},
+            )
+        if connection.execute(text(f"SELECT to_regclass('{SCHEMA_NAME}.conversations')")).scalar():
+            connection.execute(
+                text(f"DELETE FROM {SCHEMA_NAME}.conversations WHERE dataset_scope = :scope"),
+                {"scope": f"user:{clean_id}"},
+            )
+
+        connection.execute(
+            text(f"DELETE FROM {SCHEMA_NAME}.{METADATA_TABLE} WHERE dataset_id = :dataset_id"),
+            {"dataset_id": clean_id},
+        )
+
+        # If the deleted dataset was active, promote the newest remaining one in same scope.
+        if row.get("is_active"):
+            scope_owner = row.get("owner_id")
+            if scope_owner is not None:
+                next_row = connection.execute(
+                    text(
+                        f"""
+                        SELECT dataset_id FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                        WHERE owner_id = :owner_id
+                        ORDER BY imported_at DESC
+                        LIMIT 1
+                        """
+                    ),
+                    {"owner_id": scope_owner},
+                ).first()
+            else:
+                next_row = connection.execute(
+                    text(
+                        f"""
+                        SELECT dataset_id FROM {SCHEMA_NAME}.{METADATA_TABLE}
+                        WHERE owner_id IS NULL
+                        ORDER BY imported_at DESC
+                        LIMIT 1
+                        """
+                    )
+                ).first()
+            if next_row is not None:
+                connection.execute(
+                    text(
+                        f"UPDATE {SCHEMA_NAME}.{METADATA_TABLE} SET is_active = TRUE WHERE dataset_id = :d"
+                    ),
+                    {"d": next_row[0]},
+                )
+
+    return {"deleted": True, "dataset_id": clean_id, "table_name": table_name}
 
 
 def _json_safe_value(value: Any) -> Any:

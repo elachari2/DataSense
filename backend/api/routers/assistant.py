@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 import pandas as pd
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -17,6 +17,8 @@ from backend.api.mode_registry import (
     resolve_mode_config,
 )
 from backend.api.schemas import (
+    AnalyzeRequest,
+    AnalyzeResponse,
     AssistantAskRequest,
     AssistantAskResponse,
     AssistantModeInfoSchema,
@@ -29,7 +31,14 @@ from backend.api.schemas import (
 )
 from backend.config.settings import get_settings
 from backend.database.query_executor import QueryExecutor
-from backend.ingestion.dataset_storage import get_active_dataset
+from backend.ingestion.dataset_storage import assert_dataset_access, get_active_dataset, get_dataset
+from backend.security.auth import AuthenticatedUser, get_optional_user
+from backend.services.analysis_service import AnalysisService
+from backend.services.conversation_store import (
+    append_message,
+    create_conversation,
+    get_conversation,
+)
 from backend.services.dataset_context import DatasetContext
 from backend.services.schema_linking import SchemaInspector
 
@@ -277,4 +286,120 @@ def validate_sql_endpoint(request: SQLValidateRequest) -> SQLValidateResponse:
         error_code=validation.error_code.value if validation.error_code else None,
         error_message=validation.error_message,
         referenced_tables=list(validation.referenced_tables),
+    )
+
+
+@router.post("/analyze", response_model=AnalyzeResponse)
+def analyze_conversational_question(
+    request: AnalyzeRequest,
+    user: Optional[AuthenticatedUser] = Depends(get_optional_user),
+) -> AnalyzeResponse:
+    """Unified non-technical conversational endpoint supporting personal datasets and optional demos."""
+    owner_id = user.user_id if user is not None else None
+    is_admin = user is not None and user.role == "admin"
+
+    # Enforce strict ownership before reading dataset or conversation.
+    dataset_scope = (
+        f"demo:{request.demo_mode}"
+        if request.demo_mode
+        else None
+    )
+    target_dataset = None
+    if request.demo_mode is None:
+        try:
+            target_dataset = (
+                get_dataset(request.dataset_id)
+                if request.dataset_id
+                else get_active_dataset(owner_id=owner_id)
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        except SQLAlchemyError as error:
+            raise HTTPException(
+                status_code=503, detail="Base de données PostgreSQL indisponible."
+            ) from error
+
+        if request.dataset_id and target_dataset is None:
+            raise HTTPException(status_code=404, detail="Jeu de données introuvable.")
+        if target_dataset is not None:
+            try:
+                assert_dataset_access(target_dataset, user)
+            except PermissionError as error:
+                raise HTTPException(status_code=403, detail=str(error)) from error
+            dataset_scope = f"user:{target_dataset['dataset_id']}"
+        else:
+            dataset_scope = "user:none"
+
+    conversation_id = request.conversation_id
+    if conversation_id:
+        try:
+            existing_conv = get_conversation(
+                conversation_id, owner_id=owner_id, is_admin=is_admin
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        if existing_conv is None:
+            raise HTTPException(status_code=404, detail="Conversation introuvable.")
+    elif dataset_scope != "user:none":
+        try:
+            created = create_conversation(
+                dataset_scope or "user:active",
+                request.question[:80],
+                owner_id=owner_id,
+            )
+            conversation_id = created["conversation_id"]
+        except SQLAlchemyError:
+            conversation_id = None
+
+    service = AnalysisService()
+    result = service.analyze(
+        request.question,
+        dataset_id=str(target_dataset["dataset_id"]) if target_dataset else request.dataset_id,
+        demo_mode=request.demo_mode,
+        owner_id=owner_id,
+        is_admin=is_admin,
+        conversation_id=conversation_id,
+        include_technical=is_admin,
+    )
+
+    if conversation_id:
+        try:
+            append_message(conversation_id, "user", request.question)
+            append_message(
+                conversation_id,
+                "assistant",
+                result["answer"],
+                payload={
+                    "status": result.get("status"),
+                    "analysis_type": result.get("analysis_type"),
+                    "verified_numbers": result.get("verified_numbers"),
+                    "textual_evidence": result.get("textual_evidence"),
+                    "interpretation": result.get("interpretation"),
+                    "visualization": result.get("visualization"),
+                    "clarification_options": result.get("clarification_options"),
+                    "follow_up_questions": result.get("follow_up_questions"),
+                    "internal_metric_hint": result.get("internal_metric_hint"),
+                },
+            )
+        except SQLAlchemyError:
+            pass
+
+    return AnalyzeResponse(
+        conversation_id=conversation_id,
+        status=result["status"],
+        analysis_type=result["analysis_type"],
+        answer=result["answer"],
+        verified_numbers=result.get("verified_numbers"),
+        textual_evidence=result.get("textual_evidence") or [],
+        interpretation=result.get("interpretation"),
+        visualization=result.get("visualization"),
+        clarification_options=result.get("clarification_options") or [],
+        follow_up_questions=result.get("follow_up_questions") or [],
+        dataset_name=result.get("dataset_name", ""),
+        notice=result.get("notice"),
+        duration_seconds=result.get("duration_seconds", 0.0),
+        sql=result.get("sql") if is_admin else None,
+        error_code=result.get("error_code") if is_admin else None,
     )

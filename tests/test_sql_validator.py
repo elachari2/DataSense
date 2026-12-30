@@ -382,3 +382,32 @@ def test_named_parameters_survive_sql_normalization(validator):
 def test_validator_rejects_invalid_limit_configuration():
     with pytest.raises(ValueError):
         SQLValidator(default_limit=100, max_limit=50)
+
+
+def test_allows_case_expression_while_still_validating_inner_functions(validator):
+    safe = validator.validate(
+        "SELECT SUM(CASE WHEN EXTRACT(YEAR FROM update_date) = 2024 THEN 1 ELSE 0 END) AS count_2024 FROM arxiv_papers",
+        allowed_tables=TABLES,
+    )
+    assert safe.valid
+
+    unsafe = validator.validate(
+        "SELECT CASE WHEN pg_sleep(1) IS NULL THEN 1 ELSE 0 END FROM arxiv_papers",
+        allowed_tables=TABLES,
+    )
+    assert not unsafe.valid
+    assert unsafe.error_code is SQLValidationCode.FORBIDDEN_FUNCTION
+
+
+def test_allows_postgres_date_conversion_aliases_and_rejects_forbidden(validator):
+    for sql in (
+        "SELECT EXTRACT(YEAR FROM TO_DATE(\"Order Date\", 'MM/DD/YYYY')) AS yr FROM arxiv_papers",
+        "SELECT TO_TIMESTAMP('2020-01-01', 'YYYY-MM-DD') FROM arxiv_papers",
+        "SELECT TO_CHAR(update_date, 'YYYY-MM') FROM arxiv_papers",
+    ):
+        result = validator.validate(sql, allowed_tables=TABLES)
+        assert result.valid, f"Expected valid SQL: {sql} ({result.error_message})"
+
+    bad = validator.validate("SELECT pg_read_file('/etc/passwd') FROM arxiv_papers", allowed_tables=TABLES)
+    assert not bad.valid
+    assert bad.error_code is SQLValidationCode.FORBIDDEN_FUNCTION

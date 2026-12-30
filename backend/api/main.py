@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from backend.api.routers import assistant, datasets, health, semantic
+from backend.api.routers import assistant, auth, conversations, datasets, health, semantic
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,9 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(health.router)
+    app.include_router(auth.router)
     app.include_router(datasets.router)
+    app.include_router(conversations.router)
     app.include_router(assistant.router)
     app.include_router(semantic.router)
     return app

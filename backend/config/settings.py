@@ -96,6 +96,19 @@ class LLMSettings:
     max_retry_delay_seconds: float = float(
         os.getenv("GEMINI_MAX_RETRY_DELAY_SECONDS", "2")
     )
+    # Local inference (Ollama). LOCAL_ONLY forces the local provider so that
+    # no dataset content can be sent to an external LLM service.
+    ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen2.5:3b-instruct")
+    ollama_timeout_seconds: int = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180"))
+    local_only: bool = _env_bool("LOCAL_ONLY", False)
+
+    @property
+    def effective_provider(self) -> str:
+        """Provider actually used: LOCAL_ONLY always wins over LLM_PROVIDER."""
+        if self.local_only:
+            return "ollama"
+        return (self.provider or "gemini").strip().lower()
 
     def __post_init__(self) -> None:
         if not 0 <= self.max_retries_per_model <= 3:
@@ -112,11 +125,34 @@ class LLMSettings:
             )
 
 
+def _generated_secret() -> str:
+    import secrets
+
+    return secrets.token_urlsafe(48)
+
+
+_PROCESS_SECRET = _generated_secret()
+
+
+@dataclass(frozen=True)
+class SecuritySettings:
+    """Authentication and upload limits (secrets are never logged or returned)."""
+
+    # Without AUTH_SECRET a random per-process secret is used: sessions then
+    # end when the server restarts, which is safe but inconvenient.
+    auth_secret: str = os.getenv("AUTH_SECRET") or _PROCESS_SECRET
+    token_ttl_hours: int = int(os.getenv("AUTH_TOKEN_TTL_HOURS", "12"))
+    max_upload_mb: int = int(os.getenv("MAX_UPLOAD_MB", "25"))
+    max_dataset_rows: int = int(os.getenv("MAX_DATASET_ROWS", "500000"))
+    min_password_length: int = int(os.getenv("MIN_PASSWORD_LENGTH", "8"))
+
+
 @dataclass(frozen=True)
 class Settings:
     base_dir: Path = BASE_DIR
     db: DatabaseSettings = DatabaseSettings()
     llm: LLMSettings = LLMSettings()
+    security: SecuritySettings = SecuritySettings()
 
 
 _settings_instance: Optional[Settings] = None

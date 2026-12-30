@@ -1,21 +1,24 @@
 import type {
+  AnalyzeResponse,
   ArxivFiltersResponse,
   ArxivSummaryResponse,
-  AssistantAskResponse,
-  AssistantModesResponse,
+  AuthResponse,
+  ConversationDetail,
+  ConversationSummary,
   DashboardSummaryResponse,
   DatasetImportResponse,
   DatasetListResponse,
   DatasetMetadata,
-  DatasetMode,
   DatasetProfileResponse,
-  ExplorableTablesResponse,
+  DatasetUnderstandingResponse,
   HealthResponse,
+  PrivacyStatus,
   SemanticReadiness,
   SemanticSearchResponse,
   SystemStatusResponse,
   TableExplorationResponse,
-  TableStatsResponse,
+  UnderstandingProfile,
+  UserInfo,
 } from '../types/api';
 
 export class ApiError extends Error {
@@ -29,12 +32,39 @@ export class ApiError extends Error {
 }
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+const TOKEN_STORAGE_KEY = 'datasense_token';
+
+export function getStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredToken(token: string | null): void {
+  try {
+    if (token) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability in restricted contexts
+  }
+}
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getStoredToken();
+  const authHeader: Record<string, string> = token
+    ? { Authorization: `Bearer ${token}` }
+    : {};
+
   const response = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...authHeader,
       ...(init?.headers || {}),
     },
   });
@@ -58,9 +88,26 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 export const apiClient = {
   getHealth: () => requestJson<HealthResponse>('/api/health'),
 
+  getPrivacyStatus: () => requestJson<PrivacyStatus>('/api/system/privacy'),
+
+  getAdminSystemStatus: () =>
+    requestJson<SystemStatusResponse>('/api/admin/system/status'),
+
   getDashboard: () => requestJson<DashboardSummaryResponse>('/api/dashboard'),
 
-  getSystemStatus: () => requestJson<SystemStatusResponse>('/api/system/status'),
+  register: (payload: { email: string; password: string; display_name: string }) =>
+    requestJson<AuthResponse>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  login: (payload: { email: string; password: string }) =>
+    requestJson<AuthResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getMe: () => requestJson<UserInfo>('/api/auth/me'),
 
   listDatasets: () => requestJson<DatasetListResponse>('/api/datasets'),
 
@@ -83,57 +130,91 @@ export const apiClient = {
   },
 
   selectDataset: (datasetId: string) =>
-    requestJson<DatasetMetadata>(`/api/datasets/${encodeURIComponent(datasetId)}/select`, {
-      method: 'POST',
-    }),
+    requestJson<DatasetMetadata>(
+      `/api/datasets/${encodeURIComponent(datasetId)}/select`,
+      { method: 'POST' },
+    ),
 
-  listExplorableTables: () =>
-    requestJson<ExplorableTablesResponse>('/api/explore/tables'),
+  renameDataset: (datasetId: string, displayName: string) =>
+    requestJson<DatasetMetadata>(
+      `/api/datasets/${encodeURIComponent(datasetId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ display_name: displayName }),
+      },
+    ),
 
-  exploreModeTable: (
-    mode: DatasetMode,
-    tableName: string,
+  deleteDataset: (datasetId: string) =>
+    requestJson<{ deleted: boolean; dataset_id: string }>(
+      `/api/datasets/${encodeURIComponent(datasetId)}`,
+      { method: 'DELETE' },
+    ),
+
+  getDatasetProfile: (datasetId: string, rebuild = false) =>
+    requestJson<DatasetUnderstandingResponse>(
+      `/api/datasets/${encodeURIComponent(datasetId)}/profile${rebuild ? '?rebuild=true' : ''}`,
+    ),
+
+  confirmDatasetColumn: (
+    datasetId: string,
+    payload: {
+      column: string;
+      meaning?: string;
+      description?: string;
+      ambiguity_id?: string;
+    },
+  ) =>
+    requestJson<{ profile: UnderstandingProfile }>(
+      `/api/datasets/${encodeURIComponent(datasetId)}/confirm`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  exploreUserDataset: (
+    datasetId: string,
     params: {
       page?: number;
       pageSize?: number;
       search?: string;
-      filterColumn?: string;
-      filterValue?: string;
-      sortBy?: string;
-      sortDir?: 'asc' | 'desc';
     },
   ) => {
     const query = new URLSearchParams();
     if (params.page) query.set('page', String(params.page));
     if (params.pageSize) query.set('page_size', String(params.pageSize));
     if (params.search) query.set('search', params.search);
-    if (params.filterColumn) query.set('filter_column', params.filterColumn);
-    if (params.filterValue) query.set('filter_value', params.filterValue);
-    if (params.sortBy) query.set('sort_by', params.sortBy);
-    if (params.sortDir) query.set('sort_dir', params.sortDir);
     return requestJson<TableExplorationResponse>(
-      `/api/explore/${encodeURIComponent(mode)}/${encodeURIComponent(tableName)}?${query.toString()}`,
+      `/api/datasets/${encodeURIComponent(datasetId)}/explore?${query.toString()}`,
     );
   },
 
-  getModeTableStats: (mode: DatasetMode, tableName: string) =>
-    requestJson<TableStatsResponse>(
-      `/api/explore/${encodeURIComponent(mode)}/${encodeURIComponent(tableName)}/stats`,
-    ),
-
-  getAssistantModes: () =>
-    requestJson<AssistantModesResponse>('/api/assistant/modes'),
-
-  askAssistant: (payload: {
+  analyze: (payload: {
     question: string;
-    mode?: DatasetMode;
-    dataset_id?: string;
-    execute?: boolean;
+    dataset_id?: string | null;
+    demo_mode?: 'olist' | 'arxiv' | null;
+    conversation_id?: string | null;
   }) =>
-    requestJson<AssistantAskResponse>('/api/assistant/ask', {
+    requestJson<AnalyzeResponse>('/api/analyze', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  listConversations: (datasetScope?: string) => {
+    const query = datasetScope ? `?dataset_scope=${encodeURIComponent(datasetScope)}` : '';
+    return requestJson<ConversationSummary[]>(`/api/conversations${query}`);
+  },
+
+  getConversation: (conversationId: string) =>
+    requestJson<ConversationDetail>(
+      `/api/conversations/${encodeURIComponent(conversationId)}`,
+    ),
+
+  deleteConversation: (conversationId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}`,
+      { method: 'DELETE' },
+    ),
 
   getSemanticStatus: () =>
     requestJson<SemanticReadiness>('/api/semantic/status'),
